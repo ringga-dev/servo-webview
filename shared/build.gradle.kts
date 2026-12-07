@@ -29,7 +29,7 @@ kotlin {
         binaries.executable()
     }
     android {
-        namespace = "id.diggo.servo_webview.shared"
+        namespace = "ngga.ring.servo_webview.shared"
         compileSdk {
             version = release(libs.versions.android.compileSdk.get().toInt()) {
                 minorApiLevel = libs.versions.android.compileSdkMinor.get().toInt()
@@ -57,6 +57,7 @@ kotlin {
             implementation(libs.compose.uiTooling)
         }
         commonMain.dependencies {
+            api(project(":servo_webview"))
             implementation(libs.compose.runtime)
             implementation(libs.compose.foundation)
             implementation(libs.compose.material3)

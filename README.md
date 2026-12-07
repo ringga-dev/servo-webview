@@ -1,46 +1,25 @@
-This is a Kotlin Multiplatform project targeting Android, iOS, Web, Desktop (JVM).
+# ServoWebView (Kotlin Multiplatform & Compose Multiplatform)
 
-* [/iosApp](./iosApp/iosApp) contains an iOS application. Even if you’re sharing your UI with Compose Multiplatform,
-  you need this entry point for your iOS app. This is also where you should add SwiftUI code for your project.
+Cross-platform inline `ServoWebView` library (`io.github.ringga-dev:servo_webview`) with per-platform browser engines supporting Compose overlays:
 
-* [/shared](./shared/src) is for code that will be shared across your Compose Multiplatform applications.
-  It contains several subfolders:
-  - [commonMain](./shared/src/commonMain/kotlin) is for code that’s common for all targets.
-  - Other folders are for Kotlin code that will be compiled for only the platform indicated in the folder name.
-    For example, if you want to use Apple’s CoreCrypto for the iOS part of your Kotlin app,
-    the [iosMain](./shared/src/iosMain/kotlin) folder would be the right place for such calls.
-    Similarly, if you want to edit the Desktop (JVM) specific part, the [jvmMain](./shared/src/jvmMain/kotlin)
-    folder is the appropriate location.
+- **Android**: OS `android.webkit.WebView`
+- **iOS**: OS `WebKit.WKWebView`
+- **JVM Desktop (Windows, Linux, macOS)**: Embedded **Servo Browser Engine** (`v0.8.0`) — ready out of the box with **zero Rust/native build required**:
+  - Windows `x86_64` ships with precompiled in-process JNI runtime (`servo_webview_jni.dll`) bundled directly in `servo_webview/src/jvmMain/resources/native/`.
+  - Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows ship with prebuilt Servo runtimes in `servo_webview/prebuilt/`.
+- **Web (`js` / `wasmJs`)**: HTML `<iframe>` integration.
 
-### Running the apps
+See [servo_webview/README.md](./servo_webview/README.md) for library API and Maven/JitPack installation instructions.
 
-Use the run configurations provided by the run widget in your IDE's toolbar. You can also use these commands and options:
+### Running Directly After Clone (No Manual Native Build Needed)
 
-- Android app: `./gradlew :androidApp:assembleDebug`
-- Desktop app:
-  - Hot reload: `./gradlew :desktopApp:hotRun --auto`
-  - Standard run: `./gradlew :desktopApp:run`
-- Web app:
-  - Wasm target (faster, modern browsers): `./gradlew :webApp:wasmJsBrowserDevelopmentRun`
-  - JS target (slower, supports older browsers): `./gradlew :webApp:jsBrowserDevelopmentRun`
-- iOS app: open the [/iosApp](./iosApp) directory in Xcode and run it from there.
+- **Desktop (JVM)**: `./gradlew :desktopApp:run` (or `./gradlew :desktopApp:hotRun --auto`)
+- **Android**: `./gradlew :androidApp:assembleDebug`
+- **Web**: `./gradlew :webApp:wasmJsBrowserDevelopmentRun` or `./gradlew :webApp:jsBrowserDevelopmentRun`
+- **iOS**: open [./iosApp](./iosApp) in Xcode and run
 
-### Running tests
+### Running Tests
 
-Use the run button in your IDE's editor gutter, or run tests using Gradle tasks:
-
-- Android tests: `./gradlew :shared:testAndroidHostTest`
-- Desktop tests: `./gradlew :shared:jvmTest`
-- Web tests:
-  - Wasm target: `./gradlew :shared:wasmJsTest`
-  - JS target: `./gradlew :shared:jsTest`
-- iOS tests: `./gradlew :shared:iosSimulatorArm64Test`
-
----
-
-Learn more about [Kotlin Multiplatform](https://www.jetbrains.com/help/kotlin-multiplatform-dev/get-started.html),
-[Compose Multiplatform](https://kotlinlang.org/compose-multiplatform/),
-[Kotlin/Wasm](https://kotl.in/wasm/)…
-
-We would appreciate your feedback on Compose/Web and Kotlin/Wasm in the public Slack channel [#compose-web](https://slack-chats.kotlinlang.org/c/compose-web).
-If you face any issues, please report them on [YouTrack](https://youtrack.jetbrains.com/newIssue?project=CMP).
+- Desktop: `./gradlew :servo_webview:jvmTest :shared:jvmTest`
+- Android: `./gradlew :servo_webview:testAndroidHostTest :shared:testAndroidHostTest`
+- iOS (macOS host): `./gradlew :shared:iosSimulatorArm64Test`

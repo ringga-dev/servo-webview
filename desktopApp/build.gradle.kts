@@ -17,11 +17,11 @@ dependencies {
 
 compose.desktop {
     application {
-        mainClass = "id.diggo.servo_webview.MainKt"
+        mainClass = "ngga.ring.servo_webview.MainKt"
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
-            packageName = "id.diggo.servo_webview"
+            packageName = "ngga.ring.servo_webview"
             packageVersion = "1.0.0"
         }
     }

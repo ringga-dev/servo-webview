@@ -1,0 +1,237 @@
+name: Publish servo_webview Library
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to tag without v, or 0.1.0)"
+        required: false
+        default: ""
+      publish_github_packages:
+        description: "Publish artifacts to GitHub Packages"
+        type: boolean
+        default: true
+      publish_maven_central:
+        description: "Publish artifacts to Maven Central (central.sonatype.com)"
+        type: boolean
+        default: true
+      central_publishing_type:
+        description: "Maven Central publishingType (AUTOMATIC or USER_MANAGED)"
+        type: choice
+        options:
+          - AUTOMATIC
+          - USER_MANAGED
+        default: AUTOMATIC
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-native-jni:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform_dir: windows-x86_64
+            lib_file: servo_webview_jni.dll
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            platform_dir: linux-x86_64
+            lib_file: libservo_webview_jni.so
+            target: x86_64-unknown-linux-gnu
+          - os: macos-14
+            platform_dir: macos-aarch64
+            lib_file: libservo_webview_jni.dylib
+            target: aarch64-apple-darwin
+          - os: macos-13
+            platform_dir: macos-x86_64
+            lib_file: libservo_webview_jni.dylib
+            target: x86_64-apple-darwin
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang libclang-dev cmake pkg-config \
+            libfreetype6-dev libfontconfig1-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev
+
+      - name: Install Windows LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install llvm -y
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            servo_webview/native/target
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('servo_webview/native/Cargo.toml') }}
+
+      - name: Build servo_webview_jni
+        working-directory: servo_webview/native
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage native binary
+        shell: bash
+        run: |
+          mkdir -p "dist/${{ matrix.platform_dir }}"
+          cp "servo_webview/native/target/${{ matrix.target }}/release/${{ matrix.lib_file }}" "dist/${{ matrix.platform_dir }}/${{ matrix.lib_file }}"
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: servo-jni-${{ matrix.platform_dir }}
+          path: dist/${{ matrix.platform_dir }}/${{ matrix.lib_file }}
+
+  publish:
+    needs: build-native-jni
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download built native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: servo-jni-*
+          path: downloaded-natives
+
+      - name: Copy native binaries into jvmMain resources
+        run: |
+          mkdir -p servo_webview/src/jvmMain/resources/native
+          for dir in downloaded-natives/servo-jni-*; do
+            plat="${dir#downloaded-natives/servo-jni-}"
+            mkdir -p "servo_webview/src/jvmMain/resources/native/$plat"
+            cp -R "$dir/"* "servo_webview/src/jvmMain/resources/native/$plat/"
+          done
+          find servo_webview/src/jvmMain/resources/native -maxdepth 3 -ls
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.1.0"
+          fi
+          GROUP="${{ vars.POM_GROUP }}"
+          if [ -z "$GROUP" ]; then
+            GROUP="io.github.ringga-dev"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "group=$GROUP" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Android, JVM, Apple, and Web targets
+        run: |
+          ./gradlew :servo_webview:testAndroidHostTest :servo_webview:compileKotlinIosArm64 :servo_webview:compileKotlinJs :servo_webview:compileKotlinWasmJs :servo_webview:jvmTest -PPOM_VERSION="${{ steps.meta.outputs.version }}" -PPOM_GROUP="${{ steps.meta.outputs.group }}" --no-daemon --console=plain
+
+      - name: Publish to GitHub Packages
+        if: github.event_name == 'push' || inputs.publish_github_packages == true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
+        run: |
+          ./gradlew :servo_webview:publishAllPublicationsToGitHubPackagesRepository \
+            -PPOM_VERSION="${{ steps.meta.outputs.version }}" \
+            -PPOM_GROUP="${{ steps.meta.outputs.group }}" \
+            --no-daemon --console=plain
+
+      - name: Build signed Maven Central bundle
+        if: github.event_name == 'push' || inputs.publish_maven_central == true
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::SIGNING_KEY secret is required to publish signed artifacts to Maven Central."
+            exit 1
+          fi
+          ./gradlew :servo_webview:packageCentralBundle \
+            -PPOM_VERSION="${{ steps.meta.outputs.version }}" \
+            -PPOM_GROUP="${{ steps.meta.outputs.group }}" \
+            --no-daemon --console=plain
+
+      - name: Upload Central Portal deployment bundle
+        if: github.event_name == 'push' || inputs.publish_maven_central == true
+        env:
+          CENTRAL_PORTAL_USERNAME: ${{ secrets.CENTRAL_PORTAL_USERNAME }}
+          CENTRAL_PORTAL_PASSWORD: ${{ secrets.CENTRAL_PORTAL_PASSWORD }}
+        run: |
+          if [ -z "$CENTRAL_PORTAL_USERNAME" ] || [ -z "$CENTRAL_PORTAL_PASSWORD" ]; then
+            echo "::error::CENTRAL_PORTAL_USERNAME and CENTRAL_PORTAL_PASSWORD secrets are required for central.sonatype.com publishing."
+            exit 1
+          fi
+          PUBLISHING_TYPE="${{ inputs.central_publishing_type || 'AUTOMATIC' }}"
+          AUTH_TOKEN="$(printf '%s:%s' "$CENTRAL_PORTAL_USERNAME" "$CENTRAL_PORTAL_PASSWORD" | base64 | tr -d '\r\n')"
+          DEPLOYMENT_ID=$(curl --fail-with-body -sS -X POST \
+            "https://central.sonatype.com/api/v1/publisher/upload?name=servo_webview-${{ steps.meta.outputs.version }}&publishingType=${PUBLISHING_TYPE}" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            -F "bundle=@servo_webview/build/distributions/central-bundle.zip")
+          echo "Maven Central deployment ID: $DEPLOYMENT_ID"
+
+      - name: Upload Central bundle artifact
+        if: github.event_name == 'push' || inputs.publish_maven_central == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-bundle-${{ steps.meta.outputs.version }}
+          path: servo_webview/build/distributions/central-bundle.zip
+
+      - name: Stage uniquely named release binaries
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p release-assets
+          cp servo_webview/build/distributions/central-bundle.zip "release-assets/central-bundle-${{ steps.meta.outputs.version }}.zip"
+          for dir in downloaded-natives/servo-jni-*; do
+            plat="${dir#downloaded-natives/servo-jni-}"
+            for file in "$dir"/*; do
+              cp "$file" "release-assets/${plat}-$(basename "$file")"
+            done
+          done
+
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

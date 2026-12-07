@@ -33,5 +33,6 @@ plugins {
 
 include(":androidApp")
 include(":desktopApp")
+include(":servo_webview")
 include(":shared")
 include(":webApp")

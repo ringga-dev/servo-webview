@@ -1,0 +1,19 @@
+[package]
+name = "servo_webview_jni"
+version = "0.1.0"
+edition = "2024"
+description = "JNI bridge embedding the Servo browser engine for the servo_webview JVM target"
+
+[lib]
+name = "servo_webview_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+dpi = "0.1"
+euclid = "0.22"
+jni = "0.21"
+log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+servo = { version = "0.8.0", default-features = false, features = ["baked-in-resources", "bundled_freetype", "js_jit"] }
+url = "2.5"
+webrender_api = "0.70"

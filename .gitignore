@@ -2,6 +2,11 @@
 .kotlin
 .gradle
 **/build/
+servo_webview/native/target/
+servo_webview/prebuilt/
+servo_webview/src/jvmMain/resources/native/
+github-release-secrets.txt
+*.secrets*
 xcuserdata
 !src/**/build/
 local.properties

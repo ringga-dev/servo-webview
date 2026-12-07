@@ -20,7 +20,7 @@ dependencies {
 }
 
 android {
-    namespace = "id.diggo.servo_webview"
+    namespace = "ngga.ring.servo_webview"
     compileSdk {
         version = release(libs.versions.android.compileSdk.get().toInt()) {
             minorApiLevel = libs.versions.android.compileSdkMinor.get().toInt()
@@ -28,7 +28,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "id.diggo.servo_webview"
+        applicationId = "ngga.ring.servo_webview"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionCode = 1
