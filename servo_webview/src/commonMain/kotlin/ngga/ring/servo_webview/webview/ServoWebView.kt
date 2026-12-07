@@ -10,7 +10,8 @@ import androidx.compose.ui.Modifier
  * - Android: OS `android.webkit.WebView`
  * - iOS: OS `WebKit.WKWebView`
  * - JVM: Servo browser engine (in-process JNI with single-copy `Canvas` rendering or prebuilt fallback)
- * - Web (JS/Wasm): HTML `<iframe>` DOM overlay / fallback
+ * - Web (JS/Wasm): HTML `<iframe>` DOM overlay / fallback; injection + navigation features are limited by
+ *   browser same-origin, sandbox, document-start, and native navigation-policy restrictions.
  *
  * @param state Observable state holder for the WebView.
  * @param modifier Modifier applied to the WebView container.

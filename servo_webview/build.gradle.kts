@@ -15,7 +15,7 @@ plugins {
 }
 
 group = findProperty("POM_GROUP")?.toString() ?: "io.github.ringga-dev"
-version = findProperty("POM_VERSION")?.toString() ?: "0.1.0"
+version = findProperty("POM_VERSION")?.toString() ?: "0.1.1"
 
 kotlin {
     iosArm64()
@@ -65,6 +65,7 @@ kotlin {
         }
         androidMain.dependencies {
             implementation(libs.compose.ui)
+            implementation(libs.androidx.webkit)
         }
         jvmMain.dependencies {
             implementation(libs.compose.foundation)
@@ -75,6 +76,21 @@ kotlin {
         jsMain.dependencies {
             implementation(libs.wrappers.browser)
         }
+    }
+}
+
+tasks.named<Jar>("jvmJar") {
+    from(rootProject.file("LICENSE")) {
+        into("META-INF")
+        rename { "LICENSE" }
+    }
+    from(rootProject.file("NOTICE")) {
+        into("META-INF")
+        rename { "NOTICE" }
+    }
+    from(rootProject.file("THIRD_PARTY_NOTICES.md")) {
+        into("META-INF")
+        rename { "THIRD_PARTY_NOTICES.md" }
     }
 }
 

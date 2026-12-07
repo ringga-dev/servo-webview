@@ -20,12 +20,145 @@ import org.w3c.dom.events.Event
 private const val JS_BRIDGE_SCRIPT =
     "<script>(function(){if(!window.servoWebView){window.servoWebView={postMessage:function(m){window.parent.postMessage({__servoWebViewMsg:true,payload:typeof m==='string'?m:JSON.stringify(m)},'*');}};}})();</script>"
 
+private const val CONSOLE_MESSAGE_TYPE = "servoConsole"
+
+/**
+ * Console forwarding shim for documents where we can run script at document start.
+ *
+ * Coverage is limited to `srcdoc` documents created by `loadHtml` and *same-origin*
+ * `loadUrl` documents where best-effort injection succeeds. It is not injectable into
+ * cross-origin iframe documents, and same-origin `loadUrl` injection happens after
+ * `load`, so console output emitted before injection (document-start scripts, early
+ * scripts, resource errors, etc.) cannot be captured. Original console methods are
+ * saved per level and called with the original arguments; nothing restores them because
+ * the iframe is removed on disposal.
+ */
+private val CONSOLE_SHIM_SCRIPT =
+    """
+    (function() {
+        if (window.__servoConsoleHooked) return;
+        window.__servoConsoleHooked = true;
+
+        var levels = ['debug', 'log', 'info', 'warn', 'error'];
+
+        function safeToString(a) {
+            try {
+                var s = String(a);
+                if (s) return s;
+            } catch (e1) {}
+            try {
+                var tag = Object.prototype.toString.call(a);
+                if (tag) return tag;
+            } catch (e2) {}
+            return '[unserializable]';
+        }
+
+        function stringifyArg(a) {
+            if (typeof a === 'string') return a;
+            if (typeof a === 'undefined') return 'undefined';
+            if (a === null) return 'null';
+            if (typeof a === 'number' || typeof a === 'boolean') return String(a);
+            if (typeof a === 'bigint') return safeToString(a);
+            if (typeof a === 'symbol' || typeof a === 'function') return safeToString(a);
+            try {
+                var s = JSON.stringify(a);
+                if (typeof s === 'string') return s;
+            } catch (e) {}
+            return safeToString(a);
+        }
+
+        function renderArgs(args) {
+            var parts = [];
+            for (var i = 0; i < args.length; i++) {
+                try {
+                    parts.push(stringifyArg(args[i]));
+                } catch (e) {
+                    // Convert only this argument; a bad argument must not suppress others.
+                    try { parts.push(safeToString(args[i])); } catch (e2) { parts.push('[unserializable]'); }
+                }
+            }
+            return parts.join(' ');
+        }
+
+        levels.forEach(function(lvl) {
+            var orig = console[lvl];
+            console[lvl] = function() {
+                try {
+                    // `targetOrigin` is '*' (as in JS_BRIDGE); app-side checks event.source,
+                    // and event.origin additionally when the parent origin is known.
+                    window.parent.postMessage({
+                        type: '$CONSOLE_MESSAGE_TYPE',
+                        level: lvl,
+                        message: renderArgs(arguments)
+                    }, '*');
+                } catch (e) {}
+                if (orig) return orig.apply(console, arguments);
+            };
+        });
+    })();
+    """.trimIndent()
+
+private val CONSOLE_SHIM_SCRIPT_TAG = "<script>$CONSOLE_SHIM_SCRIPT</script>"
+
+private val HTML_DOCTYPE_AT_START_REGEX =
+    Regex("""^(\s*<!DOCTYPE\b[^>]*>)""", RegexOption.IGNORE_CASE)
+
+private fun attemptSameOriginConsoleInjection(iframe: HTMLIFrameElement?) {
+    val win = iframe?.contentWindow ?: return
+    // Best effort only. Browsers throw SecurityError when `eval` is called on a
+    // cross-origin Window; that (and any other injection failure) is swallowed.
+    // Same-origin injection after `load` cannot retroactively capture document-start
+    // output. A conditional `load` hook alone does not provide document-start coverage;
+    // arbitrary pages require native document-start script injection / navigation hooks.
+    runCatching { win.asDynamic().eval(CONSOLE_SHIM_SCRIPT) }
+}
+
+private val SCRIPT_CLOSING_TAG_REGEX = Regex("""</script""", RegexOption.IGNORE_CASE)
+
+private fun userScriptTag(source: String): String =
+    "<script>${SCRIPT_CLOSING_TAG_REGEX.replace(source, "<\\/script")}</script>"
+
+private fun injectScriptAtDocumentStart(html: String, scriptTag: String): String {
+    val leadingDoctype = HTML_DOCTYPE_AT_START_REGEX.find(html)
+    if (leadingDoctype == null) {
+        return scriptTag + html
+    }
+    val insertAt = leadingDoctype.range.last + 1
+    return buildString(html.length + scriptTag.length) {
+        append(html, 0, insertAt)
+        append(scriptTag)
+        append(html, insertAt, html.length)
+    }
+}
+
+/**
+ * `onShouldOverrideUrl` is provided reactively as [shouldOverrideProvider].
+ *
+ * Checks here cover programmatic navigation issued through this controller: `loadUrl` and
+ * `loadFile` (including initial content routed to them). `loadUrl` passes the URL unchanged;
+ * `loadFile` passes [normalizeFilePathToUri] output. `loadHtml` renders `srcdoc`, not a
+ * navigation URL, and is not checked. Returning `true` cancels before any controller state
+ * or iframe navigation is changed.
+ *
+ * In-page navigation cannot currently be safely intercepted: link clicks, form submissions,
+ * redirects, script-driven navigation, reload, `goBack`, `goForward`, and navigations inside
+ * same-origin or cross-origin documents require native iframe navigation policy. No in-page
+ * DOM interception is installed, and checking at `load` would run only after navigation.
+ */
 private class JsWebViewController(
     private val state: WebViewState,
     private val iframe: HTMLIFrameElement?,
     private val runtimeScripts: MutableList<WebViewUserScript>,
+    private val shouldOverrideProvider: () -> ((String) -> Boolean)?,
+    private val consoleProvider: () -> ((WebViewConsoleMessage) -> Unit)?,
 ) : WebViewPlatformController {
+    private var documentStartInjectedOnCurrentDocument: Boolean = false
+
+    fun documentStartUserScriptsInjected(): Boolean = documentStartInjectedOnCurrentDocument
+
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
+        // Programmatic navigation check. `additionalHttpHeaders` remains unapplied on iframes.
+        if (shouldOverrideProvider()?.invoke(url) == true) return
         state.content = WebViewContent.Url(url, additionalHttpHeaders)
         state.currentUrl = url
         state.loadingState = WebViewLoadingState.Loading
@@ -33,6 +166,7 @@ private class JsWebViewController(
         state.lastError = null
         iframe?.removeAttribute("srcdoc")
         iframe?.src = url
+        documentStartInjectedOnCurrentDocument = false
     }
 
     override fun loadHtml(
@@ -47,16 +181,32 @@ private class JsWebViewController(
         state.progress = 0.25f
         state.lastError = null
         val withBase = injectBaseUrlIntoHtml(html, baseUrl, mimeType)
-        val docWithBridge = if (state.settings.enableMessageBridge && mimeType.contains("html", ignoreCase = true)) {
-            "$JS_BRIDGE_SCRIPT$withBase"
-        } else {
-            withBase
+        val consoleShimEnabled = consoleProvider() != null
+        val bridgeEnabled = state.settings.enableMessageBridge && mimeType.contains("html", ignoreCase = true)
+        val documentStartScripts = buildString {
+            if (consoleShimEnabled) append(CONSOLE_SHIM_SCRIPT_TAG)
+            if (bridgeEnabled) append(JS_BRIDGE_SCRIPT)
+            runtimeScripts
+                .filter { it.injectionTime == ScriptInjectionTime.AT_DOCUMENT_START }
+                .forEach { append(userScriptTag(it.source)) }
         }
-        iframe?.srcdoc = docWithBridge
+        // `loadHtml` renders `srcdoc`, so we control document-start injection.
+        // Console shim injection is conditional only on `onConsoleMessage`; existing
+        // base-URL injection and message-bridge conditions are otherwise preserved.
+        val docWithScripts = if (documentStartScripts.isEmpty()) {
+            withBase
+        } else {
+            injectScriptAtDocumentStart(withBase, documentStartScripts)
+        }
+        iframe?.srcdoc = docWithScripts
+        documentStartInjectedOnCurrentDocument =
+            runtimeScripts.any { it.injectionTime == ScriptInjectionTime.AT_DOCUMENT_START }
     }
 
     override fun loadFile(filePath: String) {
         val uri = normalizeFilePathToUri(filePath)
+        // `onShouldOverrideUrl` receives the normalized `file://` URI for `loadFile`.
+        if (shouldOverrideProvider()?.invoke(uri) == true) return
         state.content = WebViewContent.File(filePath)
         state.currentUrl = uri
         state.loadingState = WebViewLoadingState.Loading
@@ -64,6 +214,7 @@ private class JsWebViewController(
         state.lastError = null
         iframe?.removeAttribute("srcdoc")
         iframe?.src = uri
+        documentStartInjectedOnCurrentDocument = false
     }
 
     override fun reload() {
@@ -72,7 +223,7 @@ private class JsWebViewController(
         }.onFailure {
             val current = iframe?.src
             if (!current.isNullOrBlank()) {
-                iframe?.src = current
+                iframe.src = current
             }
         }
     }
@@ -141,6 +292,8 @@ actual fun ServoWebView(
     onDispose: (() -> Unit)?,
 ) {
     val currentOnMessage = rememberUpdatedState(onMessage)
+    val currentOnConsole = rememberUpdatedState(onConsoleMessage)
+    val currentOnShouldOverride = rememberUpdatedState(onShouldOverrideUrl)
     val runtimeScripts = remember(state) { state.settings.userScripts.toMutableList() }
     val iframe = remember {
         (document.createElement("iframe") as? HTMLIFrameElement)?.apply {
@@ -150,38 +303,118 @@ actual fun ServoWebView(
             style.backgroundColor = "transparent"
         }
     }
-    val controller = remember(state, iframe) { JsWebViewController(state, iframe, runtimeScripts) }
+    val controller = remember(state, iframe) {
+        JsWebViewController(
+            state = state,
+            iframe = iframe,
+            runtimeScripts = runtimeScripts,
+            shouldOverrideProvider = { currentOnShouldOverride.value },
+            consoleProvider = { currentOnConsole.value },
+        )
+    }
 
     DisposableEffect(navigator, controller) {
         val messageListener: (Event) -> Unit = { event ->
+            if (state.settings.enableMessageBridge) {
+                val msgEvent = event as? MessageEvent
+                val sourceWindow = iframe?.contentWindow
+                // Only accept messages emitted by this component's iframe, never by other windows.
+                if (msgEvent != null && sourceWindow != null && msgEvent.source === sourceWindow) {
+                    val data = msgEvent.data?.asDynamic()
+                    if (data != null && data.__servoWebViewMsg == true) {
+                        val payload = data.payload
+                        // Bridge output is a string (non-strings were JSON.stringify'd in-page).
+                        // Ignore forged non-string payloads instead of coercing with toString().
+                        if (payload is String) {
+                            currentOnMessage.value?.invoke(payload)
+                        }
+                    }
+                }
+            }
+        }
+        val consoleMessageListener: (Event) -> Unit = { event ->
             val msgEvent = event as? MessageEvent
-            val data = msgEvent?.data?.asDynamic()
-            if (data != null && data.__servoWebViewMsg == true) {
-                val payload = data.payload?.toString()
-                if (payload != null) {
-                    currentOnMessage.value?.invoke(payload)
+            val sourceWindow = iframe?.contentWindow
+            // Source check is mandatory. `event.origin` is checked in addition when
+            // `window.location.origin` is known; source alone is required when it is not.
+            if (msgEvent != null && sourceWindow != null && msgEvent.source === sourceWindow) {
+                val data = msgEvent.data?.asDynamic()
+                if (data != null && data.type == CONSOLE_MESSAGE_TYPE) {
+                    val rawLevel = data.level
+                    val rawMessage = data.message
+                    if (rawLevel is String && rawMessage is String) {
+                        val level = when (rawLevel.lowercase()) {
+                            "debug" -> ConsoleLevel.DEBUG
+                            "log" -> ConsoleLevel.LOG
+                            "info" -> ConsoleLevel.INFO
+                            "warn" -> ConsoleLevel.WARN
+                            "error" -> ConsoleLevel.ERROR
+                            else -> null
+                        }
+                        val parentOrigin = runCatching { window.location.origin }.getOrNull()
+                        val originAccepted = if (parentOrigin.isNullOrBlank() || parentOrigin == "null") {
+                            true
+                        } else if (msgEvent.origin.isNullOrBlank()) {
+                            // No event-origin information; the mandatory source check still applies.
+                            true
+                        } else {
+                            // `srcdoc`, sandboxed documents, and opaque-origin documents use "null".
+                            msgEvent.origin == "null" || msgEvent.origin == parentOrigin
+                        }
+                        if (level != null && originAccepted) {
+                            currentOnConsole.value?.invoke(
+                                WebViewConsoleMessage(level = level, message = rawMessage),
+                            )
+                        }
+                    }
                 }
             }
         }
         val loadListener: (Event) -> Unit = {
             state.loadingState = WebViewLoadingState.Finished
             state.progress = 1f
+            state.lastError = null
             runCatching {
                 val cw = iframe?.contentWindow
                 state.pageTitle = cw?.document?.title?.takeIf { it.isNotBlank() }
                 if (state.settings.javaScriptEnabled) {
-                    runtimeScripts.forEach { script ->
-                        cw?.asDynamic()?.eval(script.source)
-                    }
+                    runtimeScripts
+                        .filter { script ->
+                            !controller.documentStartUserScriptsInjected() ||
+                                script.injectionTime != ScriptInjectionTime.AT_DOCUMENT_START
+                        }
+                        .forEach { script ->
+                            cw?.asDynamic()?.eval(script.source)
+                        }
                 }
             }
+            if (currentOnConsole.value != null) {
+                attemptSameOriginConsoleInjection(iframe)
+            }
+        }
+        val errorListener: (Event) -> Unit = {
+            state.loadingState = WebViewLoadingState.Error
+            state.progress = 1f
+            state.lastError = WebViewError(
+                code = -1,
+                description = "Unable to load content in iframe",
+                url = state.currentUrl,
+            )
         }
 
         if (iframe != null) {
+            if (!state.settings.javaScriptEnabled) {
+                // Browser-enforced sandbox; app-level eval checks alone cannot disable page JS.
+                iframe.setAttribute("sandbox", "")
+            } else {
+                iframe.removeAttribute("sandbox")
+            }
             document.body?.appendChild(iframe)
             iframe.addEventListener("load", loadListener)
+            iframe.addEventListener("error", errorListener)
         }
         window.addEventListener("message", messageListener)
+        window.addEventListener("message", consoleMessageListener)
         navigator.attachController(controller)
 
         if (state.settings.initialZoom != 1.0f && state.settings.supportZoom) {
@@ -203,8 +436,10 @@ actual fun ServoWebView(
         onDispose {
             navigator.detachController(controller)
             window.removeEventListener("message", messageListener)
+            window.removeEventListener("message", consoleMessageListener)
             if (iframe != null) {
                 iframe.removeEventListener("load", loadListener)
+                iframe.removeEventListener("error", errorListener)
                 iframe.parentNode?.removeChild(iframe)
             }
             onDispose?.invoke()

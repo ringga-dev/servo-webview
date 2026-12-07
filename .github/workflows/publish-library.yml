@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (defaults to tag without v, or 0.1.0)"
+        description: "Release version (defaults to tag without v, or 0.1.1)"
         required: false
         default: ""
       publish_github_packages:
@@ -98,7 +98,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             servo_webview/native/target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('servo_webview/native/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('servo_webview/native/Cargo.toml', 'servo_webview/native/Cargo.lock', 'servo_webview/native/src/**') }}
 
       - name: Build servo_webview_jni
         working-directory: servo_webview/native
@@ -156,7 +156,7 @@ jobs:
           elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="0.1.0"
+            VERSION="0.1.1"
           fi
           GROUP="${{ vars.POM_GROUP }}"
           if [ -z "$GROUP" ]; then

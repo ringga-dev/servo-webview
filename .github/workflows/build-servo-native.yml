@@ -78,7 +78,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             servo_webview/native/target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('servo_webview/native/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('servo_webview/native/Cargo.toml', 'servo_webview/native/Cargo.lock', 'servo_webview/native/src/**') }}
 
       - name: Build servo_webview_jni
         working-directory: servo_webview/native

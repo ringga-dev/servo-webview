@@ -1,0 +1,14 @@
+ServoWebView
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+Copyright and attribution notices in source, binary, prebuilt, generated,
+or third-party components are retained. Contributions are licensed under
+Mozilla Public License Version 2.0. See LICENSE + THIRD_PARTY_NOTICES.md.
+
+Bundled or provisioned components (including Servo, rendering libraries,
+FFmpeg, MoltenVK, FreeType, Unicode data, fonts, AndroidX, Kotlin,
+Compose, Cargo, JavaScript packages, and native runtimes) remain under
+their respective licenses. No separate license is granted by this NOTICE.

@@ -92,6 +92,49 @@ impl EngineHandle {
     }
 }
 
+fn is_tag_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':')
+}
+
+fn contains_tag(lower_html: &str, tag_name: &str) -> bool {
+    let needle = format!("<{tag_name}");
+    let bytes = lower_html.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(relative_pos) = lower_html[search_from..].find(&needle) {
+        let pos = search_from + relative_pos;
+        let after_name = pos + needle.len();
+        let boundary_ok = bytes
+            .get(after_name)
+            .is_none_or(|byte| !is_tag_name_byte(*byte));
+        if boundary_ok {
+            return true;
+        }
+        search_from = after_name;
+    }
+    false
+}
+
+/// Return the byte offset immediately after `>` for an opening tag.
+/// This is intentionally a lightweight insertion-point scanner, not an HTML parser.
+fn find_opening_tag_end(lower_html: &str, tag_name: &str) -> Option<usize> {
+    let needle = format!("<{tag_name}");
+    let bytes = lower_html.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(relative_pos) = lower_html[search_from..].find(&needle) {
+        let pos = search_from + relative_pos;
+        let after_name = pos + needle.len();
+        let boundary_ok = bytes
+            .get(after_name)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'>');
+        if boundary_ok {
+            let close_relative = lower_html[after_name..].find('>')?;
+            return Some(after_name + close_relative + 1);
+        }
+        search_from = after_name;
+    }
+    None
+}
+
 fn inject_base_url_into_html(html: &str, base_url: Option<&str>, mime_type: &str) -> String {
     let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return html.to_string();
@@ -100,7 +143,7 @@ fn inject_base_url_into_html(html: &str, base_url: Option<&str>, mime_type: &str
         return html.to_string();
     }
     let lower = html.to_ascii_lowercase();
-    if lower.contains("<base") {
+    if contains_tag(&lower, "base") {
         return html.to_string();
     }
     let escaped_base = raw_base
@@ -109,8 +152,7 @@ fn inject_base_url_into_html(html: &str, base_url: Option<&str>, mime_type: &str
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let base_tag = format!("<base href=\"{escaped_base}\">");
-    if let Some(head_pos) = lower.find("<head>") {
-        let insert_at = head_pos + "<head>".len();
+    if let Some(insert_at) = find_opening_tag_end(&lower, "head") {
         let mut out = String::with_capacity(html.len() + base_tag.len());
         out.push_str(&html[..insert_at]);
         out.push_str(&base_tag);
@@ -155,30 +197,57 @@ fn parse_file_url(path_or_uri: &str) -> Option<Url> {
     }
 }
 
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serialize Servo `JSValue` as JSON-compatible output where possible.
+/// `Undefined` is handled separately by the caller so it can remain distinct from JSON `null`.
 fn format_js_value(value: JSValue) -> String {
     match value {
-        JSValue::Undefined => "undefined".to_string(),
-        JSValue::Null => "null".to_string(),
+        JSValue::Undefined | JSValue::Null => "null".to_string(),
         JSValue::Boolean(b) => b.to_string(),
-        JSValue::Number(n) => n.to_string(),
-        JSValue::String(s) => s,
-        JSValue::Array(items) => format!(
-            "[{}]",
-            items
+        JSValue::Number(n) if n.is_finite() => n.to_string(),
+        JSValue::Number(_) => "null".to_string(),
+        JSValue::String(s) => json_string(&s),
+        JSValue::Array(items) => {
+            let items = items
                 .into_iter()
                 .map(format_js_value)
                 .collect::<Vec<_>>()
-                .join(", ")
-        ),
+                .join(",");
+            format!("[{items}]")
+        }
         JSValue::Object(map) => {
             let entries = map
                 .into_iter()
-                .map(|(k, v)| format!("{k}: {}", format_js_value(v)))
+                .map(|(k, v)| format!("{}:{}", json_string(&k), format_js_value(v)))
                 .collect::<Vec<_>>()
-                .join(", ");
+                .join(",");
             format!("{{{entries}}}")
         }
-        other => format!("{other:?}"),
+        // DOM references are not JSON cloneable. Do not invent a custom object representation.
+        JSValue::Element(_) | JSValue::ShadowRoot(_) | JSValue::Frame(_) | JSValue::Window(_) => {
+            "null".to_string()
+        }
     }
 }
 
@@ -286,6 +355,7 @@ pub fn run_engine_loop(
         animating: Cell::new(false),
         initial_ready: Cell::new(false),
         intercept_navigation: config.intercept_navigation,
+        enable_message_bridge: config.enable_message_bridge,
     });
 
     let parsed_initial = config
@@ -359,6 +429,9 @@ pub fn run_engine_loop(
                 EngineCommand::EvaluateJavaScript { script, request_id } => {
                     let cb_bridge = bridge.clone();
                     webview.evaluate_javascript(script, move |result| match result {
+                        Ok(JSValue::Undefined) => {
+                            cb_bridge.notify_js_result(request_id, None, None)
+                        }
                         Ok(value) => cb_bridge.notify_js_result(
                             request_id,
                             Some(&format_js_value(value)),

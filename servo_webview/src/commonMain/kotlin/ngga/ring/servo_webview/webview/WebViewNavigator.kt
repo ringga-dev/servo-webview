@@ -142,10 +142,18 @@ class WebViewNavigator {
     /** Suspends until [script] finishes executing in the active document and returns its result. */
     suspend fun evaluateJavaScriptAsync(script: String): String? =
         suspendCancellableCoroutine { continuation ->
-            evaluateJavaScript(script) { result ->
-                if (continuation.isActive) {
-                    continuation.resume(result)
+            val action: (WebViewPlatformController) -> Unit = { activeController ->
+                activeController.evaluateJavaScript(script) { result ->
+                    if (continuation.isActive) {
+                        continuation.resume(result)
+                    }
                 }
+            }
+            dispatch(action)
+            continuation.invokeOnCancellation {
+                // Remove an action that was queued before a controller was attached.
+                // Script already dispatched to an engine cannot necessarily be cancelled.
+                lock.withLock { pendingActions.remove(action) }
             }
         }
 

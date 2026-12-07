@@ -4,6 +4,7 @@ package ngga.ring.servo_webview.webview
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
@@ -13,9 +14,14 @@ import kotlinx.cinterop.readValue
 import platform.CoreGraphics.CGRectZero
 import platform.Foundation.NSError
 import platform.Foundation.NSMutableURLRequest
+import platform.Foundation.NSThread
 import platform.Foundation.NSURL
 import platform.Foundation.setValue
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 import platform.UIKit.UIColor
+import platform.WebKit.WKAudiovisualMediaTypeAll
+import platform.WebKit.WKAudiovisualMediaTypeNone
 import platform.WebKit.WKNavigation
 import platform.WebKit.WKNavigationAction
 import platform.WebKit.WKNavigationActionPolicy
@@ -41,20 +47,48 @@ private const val IOS_CONSOLE_SHIM_SCRIPT = """
     if (window.__servoConsoleHooked) return;
     window.__servoConsoleHooked = true;
     var levels = ['debug', 'log', 'info', 'warn', 'error'];
+    function safeToString(a) {
+        try { return String(a); } catch (e1) {}
+        try { return Object.prototype.toString.call(a); } catch (e2) {}
+        return '[unserializable]';
+    }
+    function stringifyArg(a) {
+        if (typeof a === 'string') return a;
+        if (typeof a === 'undefined') return 'undefined';
+        if (a === null) return 'null';
+        if (typeof a === 'number' || typeof a === 'boolean') return String(a);
+        if (typeof a === 'bigint' || typeof a === 'symbol' || typeof a === 'function') return safeToString(a);
+        try { var s = JSON.stringify(a); if (typeof s === 'string') return s; } catch (e) {}
+        return safeToString(a);
+    }
+    function renderArgs(args) {
+        var parts = [];
+        for (var i = 0; i < args.length; i++) {
+            try { parts.push(stringifyArg(args[i])); }
+            catch (e) { try { parts.push(safeToString(args[i])); } catch (e2) { parts.push('[unserializable]'); } }
+        }
+        return parts.join(' ');
+    }
     levels.forEach(function(lvl) {
         var orig = console[lvl];
         console[lvl] = function() {
             try {
-                var args = Array.prototype.slice.call(arguments).map(function(a) {
-                    return typeof a === 'string' ? a : JSON.stringify(a);
-                }).join(' ');
-                window.webkit.messageHandlers.$IOS_CONSOLE_HANDLER_NAME.postMessage(lvl + '|' + args);
+                window.webkit.messageHandlers.$IOS_CONSOLE_HANDLER_NAME.postMessage(lvl + '|' + renderArgs(arguments));
             } catch (e) {}
             if (orig) return orig.apply(console, arguments);
         };
     });
 })();
 """
+
+/** WKWebView + Compose rendering interactions must be performed on iOS main thread. */
+private fun dispatchToIosMain(block: () -> Unit) {
+    if (NSThread.isMainThread()) {
+        block()
+    } else {
+        dispatch_async(dispatch_get_main_queue()) { block() }
+    }
+}
 
 private fun Long.toUiColor(): UIColor {
     val a = ((this ushr 24) and 0xFF) / 255.0
@@ -64,24 +98,34 @@ private fun Long.toUiColor(): UIColor {
     return UIColor.colorWithRed(red = r, green = g, blue = b, alpha = a)
 }
 
+/** True for the URL scheme WKWebView uses for local files. */
+private fun NSURL.isFileUrl(): Boolean = scheme?.equals("file", ignoreCase = true) == true
+
 private class IosWebViewController(
     private val webView: WKWebView,
     private val state: WebViewState,
 ) : WebViewPlatformController {
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
-        val nsUrl = NSURL.URLWithString(url) ?: run {
-            state.loadingState = WebViewLoadingState.Error
-            state.lastError = WebViewError(-1, "Invalid URL: $url", url)
-            return
-        }
-        state.content = WebViewContent.Url(url, additionalHttpHeaders)
-        state.lastError = null
-        val request = NSMutableURLRequest.requestWithURL(nsUrl).apply {
-            additionalHttpHeaders.forEach { (key, value) ->
-                setValue(value, forHTTPHeaderField = key)
+        dispatchToIosMain {
+            val nsUrl = NSURL.URLWithString(url) ?: run {
+                state.loadingState = WebViewLoadingState.Error
+                state.lastError = WebViewError(-1, "Invalid URL: $url", url)
+                return@dispatchToIosMain
             }
+            if (!state.settings.allowFileAccess && nsUrl.isFileUrl()) {
+                // App-level block for controller-originated `file://` navigation only.
+                // WKWebView itself has no verified read restriction for already loaded content.
+                return@dispatchToIosMain
+            }
+            state.content = WebViewContent.Url(url, additionalHttpHeaders)
+            state.lastError = null
+            val request = NSMutableURLRequest.requestWithURL(nsUrl).apply {
+                additionalHttpHeaders.forEach { (key, value) ->
+                    setValue(value, forHTTPHeaderField = key)
+                }
+            }
+            webView.loadRequest(request)
         }
-        webView.loadRequest(request)
     }
 
     override fun loadHtml(
@@ -90,84 +134,108 @@ private class IosWebViewController(
         mimeType: String,
         encoding: String,
     ) {
-        state.content = WebViewContent.Html(html, baseUrl, mimeType, encoding)
-        state.lastError = null
-        val nsBaseUrl = baseUrl?.let { NSURL.URLWithString(it) }
-        webView.loadHTMLString(html, baseURL = nsBaseUrl)
+        dispatchToIosMain {
+            state.content = WebViewContent.Html(html, baseUrl, mimeType, encoding)
+            state.lastError = null
+            // WKWebView.loadHTMLString renders HTML UTF-8. `mimeType`, `encoding`, and base
+            // injection are not silently implemented; see remaining capability checklist.
+            val nsBaseUrl = baseUrl?.let { NSURL.URLWithString(it) }
+            webView.loadHTMLString(html, baseURL = nsBaseUrl)
+        }
     }
 
     override fun loadFile(filePath: String) {
-        val rawPath = if (filePath.startsWith("file://")) {
-            NSURL.URLWithString(filePath)?.path ?: filePath.removePrefix("file://")
-        } else {
-            filePath
+        dispatchToIosMain {
+            if (!state.settings.allowFileAccess) {
+                // App-level block only; WKWebView cannot restrict reads for content already loaded.
+                return@dispatchToIosMain
+            }
+            val rawPath = if (filePath.startsWith("file://")) {
+                NSURL.URLWithString(filePath)?.path ?: filePath.removePrefix("file://")
+            } else {
+                filePath
+            }
+            val fileUrl = NSURL.fileURLWithPath(rawPath)
+            state.content = WebViewContent.File(filePath)
+            state.currentUrl = fileUrl.absoluteString
+            state.lastError = null
+            val readAccessUrl = fileUrl.URLByDeletingLastPathComponent ?: fileUrl
+            webView.loadFileURL(fileUrl, allowingReadAccessToURL = readAccessUrl)
         }
-        val fileUrl = NSURL.fileURLWithPath(rawPath)
-        state.content = WebViewContent.File(filePath)
-        state.currentUrl = fileUrl.absoluteString
-        state.lastError = null
-        val readAccessUrl = fileUrl.URLByDeletingLastPathComponent ?: fileUrl
-        webView.loadFileURL(fileUrl, allowingReadAccessToURL = readAccessUrl)
     }
 
     override fun reload() {
-        state.lastError = null
-        webView.reload()
+        dispatchToIosMain {
+            state.lastError = null
+            webView.reload()
+        }
     }
 
     override fun stopLoading() {
-        webView.stopLoading()
+        dispatchToIosMain { webView.stopLoading() }
     }
 
     override fun goBack() {
-        if (webView.canGoBack) {
-            webView.goBack()
+        dispatchToIosMain {
+            if (webView.canGoBack) {
+                webView.goBack()
+            }
         }
     }
 
     override fun goForward() {
-        if (webView.canGoForward) {
-            webView.goForward()
+        dispatchToIosMain {
+            if (webView.canGoForward) {
+                webView.goForward()
+            }
         }
     }
 
     override fun setZoom(zoom: Float) {
-        if (!state.settings.supportZoom) return
-        val clamped = zoom.clampZoom()
-        state.zoom = clamped
-        if (state.settings.javaScriptEnabled) {
-            webView.evaluateJavaScript(
-                "if(document.documentElement){document.documentElement.style.zoom='$clamped';}",
-                completionHandler = null,
-            )
+        dispatchToIosMain {
+            if (!state.settings.supportZoom) return@dispatchToIosMain
+            val clamped = zoom.clampZoom()
+            state.zoom = clamped
+            // Native document scaling only. Do not also apply CSS `zoom`, or content would scale twice.
+            webView.pageZoom = clamped.toDouble()
         }
     }
 
     override fun scrollBy(x: Int, y: Int) {
-        webView.evaluateJavaScript("window.scrollBy($x,$y);", completionHandler = null)
+        dispatchToIosMain {
+            if (!state.settings.javaScriptEnabled) return@dispatchToIosMain
+            webView.evaluateJavaScript("window.scrollBy($x,$y);", completionHandler = null)
+        }
     }
 
     override fun scrollTo(x: Int, y: Int) {
-        webView.evaluateJavaScript("window.scrollTo($x,$y);", completionHandler = null)
+        dispatchToIosMain {
+            if (!state.settings.javaScriptEnabled) return@dispatchToIosMain
+            webView.evaluateJavaScript("window.scrollTo($x,$y);", completionHandler = null)
+        }
     }
 
     override fun addUserScript(script: WebViewUserScript) {
-        webView.configuration.userContentController.addUserScript(script.toWkUserScript())
-        if (state.loadingState == WebViewLoadingState.Finished && state.settings.javaScriptEnabled) {
-            webView.evaluateJavaScript(script.source, completionHandler = null)
+        dispatchToIosMain {
+            webView.configuration.userContentController.addUserScript(script.toWkUserScript())
+            if (state.loadingState == WebViewLoadingState.Finished && state.settings.javaScriptEnabled) {
+                webView.evaluateJavaScript(script.source, completionHandler = null)
+            }
         }
     }
 
     override fun evaluateJavaScript(script: String, onResult: ((String?) -> Unit)?) {
-        if (!state.settings.javaScriptEnabled) {
-            onResult?.invoke(null)
-            return
-        }
-        webView.evaluateJavaScript(script) { result, error ->
-            if (error != null) {
+        dispatchToIosMain {
+            if (!state.settings.javaScriptEnabled) {
                 onResult?.invoke(null)
-            } else {
-                onResult?.invoke(result?.toString())
+                return@dispatchToIosMain
+            }
+            webView.evaluateJavaScript(script) { result, error ->
+                if (error != null) {
+                    onResult?.invoke(null)
+                } else {
+                    onResult?.invoke(result?.toString())
+                }
             }
         }
     }
@@ -258,11 +326,10 @@ private class IosNavigationDelegate(
         state.pageTitle = webView.title
         state.canGoBack = webView.canGoBack
         state.canGoForward = webView.canGoForward
-        if (state.zoom != 1.0f && state.settings.javaScriptEnabled) {
-            webView.evaluateJavaScript(
-                "if(document.documentElement){document.documentElement.style.zoom='${state.zoom}';}",
-                completionHandler = null,
-            )
+        if (state.settings.supportZoom) {
+            // Reapply native zoom for newly loaded documents. No CSS `zoom`, viewport
+            // injection, or JavaScript requirement; `supportZoom=false` skips this entirely.
+            webView.pageZoom = state.zoom.clampZoom().toDouble()
         }
     }
 
@@ -350,7 +417,7 @@ actual fun ServoWebView(
     val consoleHandler = remember(state) {
         IosConsoleMessageHandler { currentOnConsole.value }
     }
-    val controllerHolder = remember { arrayOfNulls<IosWebViewController>(1) }
+    val controllerHolder = remember(state, navigator) { arrayOfNulls<IosWebViewController>(1) }
 
     DisposableEffect(navigator, state) {
         onDispose {
@@ -359,8 +426,9 @@ actual fun ServoWebView(
         }
     }
 
-    UIKitView(
-        modifier = modifier,
+    key(state, navigator) {
+        UIKitView(
+            modifier = modifier,
         factory = {
             val contentController = WKUserContentController().apply {
                 configureScripts(state.settings, messageHandler, consoleHandler)
@@ -368,7 +436,26 @@ actual fun ServoWebView(
             val configuration = WKWebViewConfiguration().apply {
                 preferences.javaScriptEnabled = state.settings.javaScriptEnabled
                 allowsInlineMediaPlayback = true
+                mediaTypesRequiringUserActionForPlayback =
+                    if (state.settings.mediaPlaybackRequiresUserGesture) {
+                        WKAudiovisualMediaTypeAll
+                    } else {
+                        WKAudiovisualMediaTypeNone
+                    }
                 userContentController = contentController
+
+                // domStorageEnabled: unsupported. The verified WKWebViewConfiguration.websiteDataStore
+                // / WKWebsiteDataStore.defaultDataStore() / nonPersistentDataStore() choices affect
+                // persistence, not whether localStorage, sessionStorage, or IndexedDB APIs are enabled.
+                // No verified DOM-storage disable switch exists in the cached Kotlin/Native WebKit API.
+
+                // allowUniversalAccessFromFileUrls: unsupported. No verified WKWebViewConfiguration
+                // origin-policy switch exists; WKWebsiteDataStore does not control it. Such a setting
+                // cannot be added to an already-created WKWebView after creation anyway. No-op.
+
+                // allowFileAccess=false gates controller loadFile/loadUrl(file://) in IosWebViewController.
+                // It is not a WKWebView sandbox: `allowingReadAccessToURL` on loadFileURL grants reads;
+                // it cannot restrict reads, page-initiated navigation, file bases, redirects, or history.
             }
             WKWebView(frame = CGRectZero.readValue(), configuration = configuration).apply {
                 val bg = state.settings.backgroundColorArgb.toUiColor()
@@ -377,6 +464,23 @@ actual fun ServoWebView(
                 scrollView.backgroundColor = bg
                 this.navigationDelegate = navigationDelegate
                 state.settings.userAgent?.let { customUserAgent = it }
+
+                // Zoom uses WKWebView.pageZoom, never CSS `zoom`, avoiding double scaling.
+                scrollView.pinchGestureRecognizer?.let { pinch ->
+                    pinch.enabled = state.settings.supportZoom
+                }
+                // Pinch itself remains subject to document viewport permissions; no viewport
+                // metadata is injected or overwritten. scrollView zoomScale / minimumZoomScale /
+                // maximumZoomScale / bouncesZoom are intentionally not used for WKWebView pageZoom.
+                // `state.zoom` tracks programmatic zoom; it is not synchronized with transient pinch scale.
+                if (state.settings.supportZoom) {
+                    pageZoom = state.zoom.clampZoom().toDouble()
+                    // `state.zoom` is clamped in common; `initialZoom` can no longer bypass
+                    // `supportZoom=false`, and `setZoom`/`didFinishNavigation` share clampZoom.
+                }
+                // With `supportZoom=false`, pageZoom is left at its newly-created default;
+                // `setZoom`, `initialZoom`, `didFinishNavigation`, pinch, CSS zoom, and viewport
+                // reapply are all blocked. No viewport shim is installed.
 
                 val controller = IosWebViewController(this, state)
                 controllerHolder[0] = controller
@@ -398,6 +502,9 @@ actual fun ServoWebView(
         },
         update = { webView ->
             webView.configuration.preferences.javaScriptEnabled = state.settings.javaScriptEnabled
+            webView.scrollView.pinchGestureRecognizer?.let { pinch ->
+                pinch.enabled = state.settings.supportZoom
+            }
             val bg = state.settings.backgroundColorArgb.toUiColor()
             webView.backgroundColor = bg
             webView.scrollView.backgroundColor = bg
@@ -418,5 +525,6 @@ actual fun ServoWebView(
             webView.navigationDelegate = null
             onDispose?.invoke()
         },
-    )
+        )
+    }
 }

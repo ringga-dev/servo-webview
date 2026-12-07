@@ -14,15 +14,39 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.util.concurrent.CopyOnWriteArrayList
 
 private const val ANDROID_BRIDGE_OBJECT = "__servoWebViewNative"
+
+private val androidMainHandler = Handler(Looper.getMainLooper())
+
+/** Android WebView requires all calls + rendering interactions on the UI thread. */
+private fun dispatchToAndroidMain(block: () -> Unit) {
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+        block()
+    } else {
+        androidMainHandler.post { block() }
+    }
+}
 private const val BRIDGE_SHIM_SCRIPT =
     "(function(){if(!window.servoWebView){window.servoWebView={postMessage:function(m){$ANDROID_BRIDGE_OBJECT.postMessage(typeof m==='string'?m:JSON.stringify(m));}};}})();"
+
+/** Origin matching rule that matches any origin (see WebViewCompat.addDocumentStartJavaScript rules); `"*"` is the wildcard. */
+private val DOCUMENT_START_ALLOWED_ORIGINS = setOf("*")
+
+private fun isDocumentStartScriptSupported(): Boolean =
+    WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+
+private fun WebView.registerDocumentStartScript(source: String) {
+    WebViewCompat.addDocumentStartJavaScript(this, source, DOCUMENT_START_ALLOWED_ORIGINS)
+}
 
 private class AndroidMessageBridge(
     private val mainHandler: Handler,
@@ -40,14 +64,17 @@ private class AndroidWebViewController(
     private val webView: WebView,
     private val state: WebViewState,
     private val runtimeScripts: CopyOnWriteArrayList<WebViewUserScript>,
+    private val nativeDocumentStartScriptsSupported: Boolean,
 ) : WebViewPlatformController {
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
-        state.content = WebViewContent.Url(url, additionalHttpHeaders)
-        state.lastError = null
-        if (additionalHttpHeaders.isEmpty()) {
-            webView.loadUrl(url)
-        } else {
-            webView.loadUrl(url, additionalHttpHeaders)
+        dispatchToAndroidMain {
+            state.content = WebViewContent.Url(url, additionalHttpHeaders)
+            state.lastError = null
+            if (additionalHttpHeaders.isEmpty()) {
+                webView.loadUrl(url)
+            } else {
+                webView.loadUrl(url, additionalHttpHeaders)
+            }
         }
     }
 
@@ -57,72 +84,107 @@ private class AndroidWebViewController(
         mimeType: String,
         encoding: String,
     ) {
-        state.content = WebViewContent.Html(html, baseUrl, mimeType, encoding)
-        state.lastError = null
-        webView.loadDataWithBaseURL(baseUrl, html, mimeType, encoding, null)
+        dispatchToAndroidMain {
+            state.content = WebViewContent.Html(html, baseUrl, mimeType, encoding)
+            state.lastError = null
+            webView.loadDataWithBaseURL(baseUrl, html, mimeType, encoding, null)
+        }
     }
 
     override fun loadFile(filePath: String) {
-        val uri = normalizeFilePathToUri(filePath)
-        state.content = WebViewContent.File(filePath)
-        state.currentUrl = uri
-        state.lastError = null
-        webView.loadUrl(uri)
+        dispatchToAndroidMain {
+            val uri = normalizeFilePathToUri(filePath)
+            state.content = WebViewContent.File(filePath)
+            state.currentUrl = uri
+            state.lastError = null
+            webView.loadUrl(uri)
+        }
     }
 
     override fun reload() {
-        state.lastError = null
-        webView.reload()
+        dispatchToAndroidMain {
+            state.lastError = null
+            webView.reload()
+        }
     }
 
     override fun stopLoading() {
-        webView.stopLoading()
+        dispatchToAndroidMain { webView.stopLoading() }
     }
 
     override fun goBack() {
-        if (webView.canGoBack()) {
-            webView.goBack()
+        dispatchToAndroidMain {
+            if (webView.canGoBack()) {
+                webView.goBack()
+            }
         }
     }
 
     override fun goForward() {
-        if (webView.canGoForward()) {
-            webView.goForward()
+        dispatchToAndroidMain {
+            if (webView.canGoForward()) {
+                webView.goForward()
+            }
         }
     }
 
     override fun setZoom(zoom: Float) {
-        if (!state.settings.supportZoom) return
-        val clamped = zoom.clampZoom()
-        state.zoom = clamped
-        webView.setInitialScale((clamped * 100f).toInt().coerceAtLeast(1))
-        if (state.settings.javaScriptEnabled) {
-            webView.evaluateJavascript("if(document.documentElement){document.documentElement.style.zoom='$clamped';}", null)
+        dispatchToAndroidMain {
+            if (!state.settings.supportZoom) return@dispatchToAndroidMain
+            val clamped = zoom.clampZoom()
+            state.zoom = clamped
+            if (state.settings.javaScriptEnabled) {
+                webView.evaluateJavascript("if(document.documentElement){document.documentElement.style.zoom='$clamped';}", null)
+            } else {
+                webView.setInitialScale((clamped * 100f).toInt().coerceAtLeast(1))
+            }
         }
     }
 
     override fun scrollBy(x: Int, y: Int) {
-        webView.scrollBy(x, y)
+        dispatchToAndroidMain {
+            if (state.settings.javaScriptEnabled) {
+                webView.evaluateJavascript("window.scrollBy($x,$y);", null)
+            } else {
+                // Keep native scrolling available when page JavaScript is disabled.
+                webView.scrollBy(x, y)
+            }
+        }
     }
 
     override fun scrollTo(x: Int, y: Int) {
-        webView.scrollTo(x, y)
+        dispatchToAndroidMain {
+            if (state.settings.javaScriptEnabled) {
+                webView.evaluateJavascript("window.scrollTo($x,$y);", null)
+            } else {
+                webView.scrollTo(x, y)
+            }
+        }
     }
 
     override fun addUserScript(script: WebViewUserScript) {
-        runtimeScripts.add(script)
-        if (state.loadingState == WebViewLoadingState.Finished && state.settings.javaScriptEnabled) {
-            webView.evaluateJavascript(script.source, null)
+        dispatchToAndroidMain {
+            runtimeScripts.add(script)
+            if (nativeDocumentStartScriptsSupported && script.injectionTime == ScriptInjectionTime.AT_DOCUMENT_START) {
+                // Native document-start registration only covers documents that begin loading after this call;
+                // it does not retroactively inject into the current document.
+                webView.registerDocumentStartScript(script.source)
+            }
+            if (state.loadingState == WebViewLoadingState.Finished && state.settings.javaScriptEnabled) {
+                webView.evaluateJavascript(script.source, null)
+            }
         }
     }
 
     override fun evaluateJavaScript(script: String, onResult: ((String?) -> Unit)?) {
-        if (!state.settings.javaScriptEnabled) {
-            onResult?.invoke(null)
-            return
-        }
-        webView.evaluateJavascript(script) { value ->
-            onResult?.invoke(value)
+        dispatchToAndroidMain {
+            if (!state.settings.javaScriptEnabled) {
+                onResult?.invoke(null)
+                return@dispatchToAndroidMain
+            }
+            webView.evaluateJavascript(script) { value ->
+                onResult?.invoke(value)
+            }
         }
     }
 }
@@ -139,8 +201,13 @@ private fun WebView.injectScriptsFor(
     settings: WebViewSettings,
     scripts: List<WebViewUserScript>,
     timing: ScriptInjectionTime,
+    nativeDocumentStartScriptsSupported: Boolean,
 ) {
     if (!settings.javaScriptEnabled) return
+    if (timing == ScriptInjectionTime.AT_DOCUMENT_START && nativeDocumentStartScriptsSupported) {
+        // Document-start scripts are already registered natively; avoid duplicate injection.
+        return
+    }
     if (settings.enableMessageBridge && timing == ScriptInjectionTime.AT_DOCUMENT_START) {
         evaluateJavascript(BRIDGE_SHIM_SCRIPT, null)
     }
@@ -163,7 +230,7 @@ actual fun ServoWebView(
     onCreated: (() -> Unit)?,
     onDispose: (() -> Unit)?,
 ) {
-    val controllerHolder = remember { arrayOfNulls<AndroidWebViewController>(1) }
+    val controllerHolder = remember(state, navigator) { arrayOfNulls<AndroidWebViewController>(1) }
     val runtimeScripts = remember(state) { CopyOnWriteArrayList(state.settings.userScripts) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val currentOnMessage = rememberUpdatedState(onMessage)
@@ -179,10 +246,12 @@ actual fun ServoWebView(
         }
     }
 
-    AndroidView(
-        modifier = modifier,
+    key(state, navigator) {
+        AndroidView(
+            modifier = modifier,
         factory = { context ->
             WebView(context).apply {
+                val nativeDocumentStartScriptsSupported = isDocumentStartScriptSupported()
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -211,10 +280,6 @@ actual fun ServoWebView(
                     )
                 }
 
-                if (state.settings.initialZoom != 1.0f && state.settings.supportZoom) {
-                    setInitialScale((state.settings.initialZoom.clampZoom() * 100f).toInt().coerceAtLeast(1))
-                }
-
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
@@ -234,7 +299,12 @@ actual fun ServoWebView(
                         view?.let {
                             state.canGoBack = it.canGoBack()
                             state.canGoForward = it.canGoForward()
-                            it.injectScriptsFor(state.settings, runtimeScripts, ScriptInjectionTime.AT_DOCUMENT_START)
+                            it.injectScriptsFor(
+                                state.settings,
+                                runtimeScripts,
+                                ScriptInjectionTime.AT_DOCUMENT_START,
+                                nativeDocumentStartScriptsSupported,
+                            )
                         }
                     }
 
@@ -251,12 +321,21 @@ actual fun ServoWebView(
                             state.pageTitle = it.title
                             state.canGoBack = it.canGoBack()
                             state.canGoForward = it.canGoForward()
-                            it.injectScriptsFor(state.settings, runtimeScripts, ScriptInjectionTime.AT_DOCUMENT_END)
-                            if (state.zoom != 1.0f && state.settings.javaScriptEnabled) {
-                                it.evaluateJavascript(
-                                    "if(document.documentElement){document.documentElement.style.zoom='${state.zoom}';}",
-                                    null,
-                                )
+                            it.injectScriptsFor(
+                                state.settings,
+                                runtimeScripts,
+                                ScriptInjectionTime.AT_DOCUMENT_END,
+                                nativeDocumentStartScriptsSupported,
+                            )
+                            if (state.settings.supportZoom && state.zoom != 1.0f) {
+                                if (state.settings.javaScriptEnabled) {
+                                    it.evaluateJavascript(
+                                        "if(document.documentElement){document.documentElement.style.zoom='${state.zoom}';}",
+                                        null,
+                                    )
+                                } else {
+                                    it.setInitialScale((state.zoom * 100f).toInt().coerceAtLeast(1))
+                                }
                             }
                         }
                     }
@@ -302,7 +381,20 @@ actual fun ServoWebView(
                     }
                 }
 
-                val controller = AndroidWebViewController(this, state, runtimeScripts)
+                if (nativeDocumentStartScriptsSupported) {
+                    // Native document-start scripts must be registered before any page load begins;
+                    // scripts only run in documents that begin loading after registration.
+                    if (state.settings.enableMessageBridge) {
+                        registerDocumentStartScript(BRIDGE_SHIM_SCRIPT)
+                    }
+                    runtimeScripts
+                        .filter { it.injectionTime == ScriptInjectionTime.AT_DOCUMENT_START }
+                        .forEach { userScript ->
+                            registerDocumentStartScript(userScript.source)
+                        }
+                }
+
+                val controller = AndroidWebViewController(this, state, runtimeScripts, nativeDocumentStartScriptsSupported)
                 controllerHolder[0] = controller
                 navigator.attachController(controller)
 
@@ -341,5 +433,6 @@ actual fun ServoWebView(
             webView.destroy()
             onDispose?.invoke()
         },
-    )
+        )
+    }
 }

@@ -5,6 +5,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import java.io.File
 import java.net.ServerSocket
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -525,11 +526,25 @@ internal class ServoPrebuiltController(
                 state.loadingState = WebViewLoadingState.Loading
                 state.progress = 0.3f
             }
-            runCatching { postJson("$baseUrl/session/$sid/refresh", "{}") }
-            installRuntimeHooksAndScripts(sid)
-            SwingUtilities.invokeLater {
-                state.loadingState = WebViewLoadingState.Finished
-                state.progress = 1f
+            val refreshError = runCatching { postJson("$baseUrl/session/$sid/refresh", "{}") }.exceptionOrNull()
+            if (refreshError == null) {
+                installRuntimeHooksAndScripts(sid)
+                SwingUtilities.invokeLater {
+                    if (state.lastError == null || state.loadingState != WebViewLoadingState.Error) {
+                        state.loadingState = WebViewLoadingState.Finished
+                    }
+                    state.progress = 1f
+                }
+            } else {
+                SwingUtilities.invokeLater {
+                    state.loadingState = WebViewLoadingState.Error
+                    state.lastError = WebViewError(
+                        code = -1,
+                        description = refreshError.message ?: "Reload failed",
+                        url = state.currentUrl,
+                    )
+                    state.progress = 1f
+                }
             }
             queueLock.withLock {
                 needsFrameCapture = true
@@ -598,7 +613,7 @@ internal class ServoPrebuiltController(
             return
         }
         enqueueCommand { sid ->
-            val result = executeSyncRaw(sid, script)
+            val result = runCatching { executeEvaluation(sid, script) }.getOrNull()
             SwingUtilities.invokeLater { onResult?.invoke(result) }
             queueLock.withLock {
                 needsFrameCapture = true
@@ -607,13 +622,43 @@ internal class ServoPrebuiltController(
         }
     }
 
+    /** Evaluate expressions + statements; raw function-body `return` remains supported. */
+    private fun executeEvaluation(sid: String, script: String): String? {
+        val trimmed = script.trim()
+        if (trimmed.isEmpty()) return null
+        val startsWithReturn = RETURN_AT_START_REGEX.containsMatchIn(trimmed) ||
+            RETURN_AFTER_STATEMENT_REGEX.containsMatchIn(trimmed)
+        val scriptToRun = if (startsWithReturn) {
+            script
+        } else {
+            // `eval` receives the complete expression or statement sequence. The outer
+            // WebDriver function returns the inner result. We always pass source as data;
+            // no string concatenation of untrusted source into a JS string literal.
+            val sourceLiteral = "\"" + escapeJson(script) + "\""
+            "return eval($sourceLiteral);"
+        }
+        if (startsWithReturn) return executeSyncRawOrThrow(sid, scriptToRun)
+        return try {
+            executeSyncRawOrThrow(sid, scriptToRun)
+        } catch (t: Throwable) {
+            // Servo reports parse/compilation failure for syntax invalid in `eval(...)`.
+            // Retry only on compilation failure; never re-run runtime side effects/errors.
+            if (!isJavaScriptCompilationFailure(t)) throw t
+            executeSyncRawOrThrow(sid, script)
+        }
+    }
+
     private fun executeSyncRaw(sid: String, script: String): String? = runCatching {
+        executeSyncRawOrThrow(sid, script)
+    }.getOrNull()
+
+    private fun executeSyncRawOrThrow(sid: String, script: String): String? {
         val resp = postJson(
             "$baseUrl/session/$sid/execute/sync",
             """{"script":"${escapeJson(script)}","args":[]}""",
         )
-        extractJsonValue(resp)
-    }.getOrNull()
+        return extractJsonValue(resp)
+    }
 
     private fun installRuntimeHooksAndScripts(sid: String) {
         if (!state.settings.javaScriptEnabled) return
@@ -631,15 +676,32 @@ internal class ServoPrebuiltController(
                     }
                     if (!window.__servoConsoleHooked && ${onConsoleMessage != null}) {
                         window.__servoConsoleHooked = true;
+                        function safeToString(a) {
+                            try { return String(a); } catch (e1) {}
+                            try { return Object.prototype.toString.call(a); } catch (e2) {}
+                            return '[unserializable]';
+                        }
+                        function stringifyArg(a) {
+                            if (typeof a === 'string') return a;
+                            if (typeof a === 'undefined') return 'undefined';
+                            if (a === null) return 'null';
+                            if (typeof a === 'number' || typeof a === 'boolean') return String(a);
+                            if (typeof a === 'bigint' || typeof a === 'symbol' || typeof a === 'function') return safeToString(a);
+                            try { var s = JSON.stringify(a); if (typeof s === 'string') return s; } catch (e) {}
+                            return safeToString(a);
+                        }
+                        function renderArgs(args) {
+                            var parts = [];
+                            for (var i = 0; i < args.length; i++) {
+                                try { parts.push(stringifyArg(args[i])); }
+                                catch (e) { try { parts.push(safeToString(args[i])); } catch (e2) { parts.push('[unserializable]'); } }
+                            }
+                            return parts.join(' ');
+                        }
                         ['debug','log','info','warn','error'].forEach(function(lvl) {
                             var orig = console[lvl];
                             console[lvl] = function() {
-                                try {
-                                    var text = Array.prototype.slice.call(arguments).map(function(a) {
-                                        return typeof a === 'string' ? a : JSON.stringify(a);
-                                    }).join(' ');
-                                    window.__servoConsoleQueue.push(lvl + '|' + text);
-                                } catch (e) {}
+                                try { window.__servoConsoleQueue.push(lvl + '|' + renderArgs(arguments)); } catch (e) {}
                                 if (orig) return orig.apply(console, arguments);
                             };
                         });
@@ -666,8 +728,8 @@ internal class ServoPrebuiltController(
                 var msgs = (window.__servoMsgQueue || []).splice(0);
                 var logs = (window.__servoConsoleQueue || []).splice(0);
                 if (msgs.length === 0 && logs.length === 0) return "";
-                return msgs.map(function(m) { return "M:" + m; })
-                    .concat(logs.map(function(l) { return "C:" + l; }))
+                return msgs.map(function(m) { return "M:" + encodeURIComponent(m); })
+                    .concat(logs.map(function(l) { return "C:" + encodeURIComponent(l); }))
                     .join("\n");
             })();
             """.trimIndent(),
@@ -676,11 +738,13 @@ internal class ServoPrebuiltController(
         raw.split('\n').forEach { entry ->
             when {
                 entry.startsWith("M:") -> {
-                    val payload = entry.removePrefix("M:")
-                    SwingUtilities.invokeLater { onMessage?.invoke(payload) }
+                    if (state.settings.enableMessageBridge) {
+                        val payload = decodeTransport(entry.removePrefix("M:"))
+                        SwingUtilities.invokeLater { onMessage?.invoke(payload) }
+                    }
                 }
                 entry.startsWith("C:") -> {
-                    val body = entry.removePrefix("C:")
+                    val body = decodeTransport(entry.removePrefix("C:"))
                     val sep = body.indexOf('|')
                     val lvlName = if (sep > 0) body.substring(0, sep) else "log"
                     val msg = if (sep > 0) body.substring(sep + 1) else body
@@ -909,6 +973,19 @@ internal class ServoPrebuiltController(
             .build()
         http.send(req, HttpResponse.BodyHandlers.discarding())
     }
+}
+
+private fun decodeTransport(value: String): String = runCatching {
+    URLDecoder.decode(value, StandardCharsets.UTF_8)
+}.getOrDefault(value)
+
+private val RETURN_AT_START_REGEX = Regex("""^return\b""")
+private val RETURN_AFTER_STATEMENT_REGEX = Regex("""(?:;|\n)\s*return\b""")
+
+private fun isJavaScriptCompilationFailure(error: Throwable): Boolean {
+    val message = error.message.orEmpty()
+    return message.contains("CompilationFailure", ignoreCase = true) ||
+        message.contains("Unexpected token", ignoreCase = true)
 }
 
 private fun normalizeScrollDelta(raw: Float): Int {
