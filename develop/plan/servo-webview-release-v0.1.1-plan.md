@@ -1,7 +1,7 @@
 # ServoWebView `v0.1.1` — Release Plan
 
 **Status:** Recommended `v0.1.1-rc.1`, final `v0.1.1`.
-**Baseline:** `v0.1.0`, `POM_VERSION` fallback `0.1.0`.
+**Baseline:** `v0.1.0`, `POM_VERSION` fallback `0.1.1`.
 **Target version:** `0.1.1`.
 **Tag:** `v0.1.1`.
 **Package:** `io.github.ringga-dev:servo_webview`.

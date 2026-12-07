@@ -2,15 +2,13 @@
 
 All notable changes. ServoWebView uses Semantic Versioning where practical + Mozilla Public License Version 2.0.
 
-**Baseline:** `v0.1.0`. **Next planned patch:** `v0.1.1`. **Not yet released.**
+**Baseline:** `v0.1.0`. **Release:** `v0.1.1`. 
 
 ## [Unreleased]
 
-- `v0.1.1` release plan.
-- `v0.1.1-rc.1`, final `v0.1.1`.
-- `POM_VERSION=0.1.1`, tag `v0.1.1`.
+No unreleased changes. Release `v0.1.1`, `POM_VERSION=0.1.1`, tag `v0.1.1`. 
 
-## [0.1.1] - UNRELEASED
+## [0.1.1] - 2026-12-07
 
 ### Added
 
