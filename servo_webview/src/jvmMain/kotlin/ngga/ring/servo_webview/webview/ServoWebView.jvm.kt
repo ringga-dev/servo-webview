@@ -380,7 +380,7 @@ private fun JniServoWebView(
     val currentOnConsole = rememberUpdatedState(onConsoleMessage)
     val currentShouldOverride = rememberUpdatedState(onShouldOverrideUrl)
 
-    DisposableEffect(navigator, state) {
+    DisposableEffect(navigator, state, onShouldOverrideUrl != null) {
         val initialUrl = state.content.toInitialUrlOrNull()
         val initialScripts = if (state.settings.javaScriptEnabled) {
             state.settings.userScripts
@@ -402,7 +402,16 @@ private fun JniServoWebView(
             }
 
             override fun onUrlChanged(url: String) {
-                SwingUtilities.invokeLater { state.currentUrl = url }
+                SwingUtilities.invokeLater {
+                    state.currentUrl = when {
+                        !url.startsWith("data:", ignoreCase = true) -> url
+                        // Servo reports inline HTML as a complete data: document. Keep the
+                        // caller-visible base URL instead of exposing (or leaking) full HTML.
+                        state.content is WebViewContent.Html ->
+                            (state.content as? WebViewContent.Html)?.baseUrl
+                        else -> null
+                    }
+                }
             }
 
             override fun onTitleChanged(title: String?) {
@@ -417,9 +426,14 @@ private fun JniServoWebView(
                         0 -> {
                             state.loadingState = WebViewLoadingState.Loading
                             state.progress = 0.25f
+                            state.lastError = null
                         }
                         else -> {
-                            state.loadingState = WebViewLoadingState.Finished
+                            // Complete + Stopped are not error resets. Preserve an error already
+                            // reported for this navigation instead of overwriting it with Finished.
+                            if (state.lastError == null) {
+                                state.loadingState = WebViewLoadingState.Finished
+                            }
                             state.progress = 1f
                         }
                     }
@@ -461,7 +475,7 @@ private fun JniServoWebView(
             scaleFactor = density.density,
             initialUrl = initialUrl,
             userAgent = state.settings.userAgent,
-            initialZoom = state.settings.initialZoom.clampZoom(),
+            initialZoom = if (state.settings.supportZoom) state.settings.initialZoom.clampZoom() else 1.0f,
             enableMessageBridge = state.settings.javaScriptEnabled && state.settings.enableMessageBridge,
             interceptNavigation = onShouldOverrideUrl != null,
             initialScripts = initialScripts,

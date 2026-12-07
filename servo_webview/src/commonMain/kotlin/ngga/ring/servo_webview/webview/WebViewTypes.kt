@@ -120,6 +120,11 @@ fun Float.clampZoom(): Float = coerceIn(WEBVIEW_MIN_ZOOM, WEBVIEW_MAX_ZOOM)
 
 /**
  * Normalizes a local filesystem path (Windows, POSIX, or `file://` URI) into a standard `file://` URI.
+ *
+ * Raw filesystem paths are percent-encoded per `/`-separated segment. Already-formed `file://`
+ * URIs are returned unchanged; callers should pass raw paths when they need raw `%`, `#`, `?`,
+ * or spaces in a filename. Relative paths are anchored under `/` here; platform backends may
+ * resolve relative paths against the working directory before calling this helper.
  */
 fun normalizeFilePathToUri(path: String): String {
     val trimmed = path.trim()
@@ -130,11 +135,41 @@ fun normalizeFilePathToUri(path: String): String {
     val isWindowsDrive = forwardSlashes.length >= 2 &&
         forwardSlashes[0].isLetter() &&
         forwardSlashes[1] == ':'
+    val encodedPath = forwardSlashes
+        .split('/')
+        .mapIndexed { index, segment ->
+            // Preserve the `X:` drive prefix in `X:/...`.
+            if (index == 0 && isWindowsDrive) segment else percentEncodeUriSegment(segment)
+        }
+        .joinToString("/")
     return when {
-        isWindowsDrive -> "file:///$forwardSlashes"
-        forwardSlashes.startsWith("/") -> "file://$forwardSlashes"
-        else -> "file:///$forwardSlashes"
+        isWindowsDrive -> "file:///$encodedPath"
+        forwardSlashes.startsWith("/") -> "file://$encodedPath"
+        else -> "file:///$encodedPath"
     }
+}
+
+private val URI_UNRESERVED_CHARACTERS =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".toSet()
+private val HEX_DIGITS = "0123456789ABCDEF".toCharArray()
+
+private fun percentEncodeUriSegment(segment: String): String {
+    if (segment.isEmpty()) return segment
+    val bytes = segment.encodeToByteArray()
+    val out = StringBuilder(segment.length)
+    for (byte in bytes) {
+        val value = byte.toInt() and 0xFF
+        val char = value.toChar()
+        // Bytes >= 0x80 must never be inspected as Latin-1 letters/digits.
+        if (value < 0x80 && char in URI_UNRESERVED_CHARACTERS) {
+            out.append(char)
+        } else {
+            out.append('%')
+            out.append(HEX_DIGITS[value ushr 4])
+            out.append(HEX_DIGITS[value and 0x0F])
+        }
+    }
+    return out.toString()
 }
 
 /**
@@ -148,16 +183,16 @@ fun injectBaseUrlIntoHtml(
 ): String {
     val cleanBase = baseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return html
     if (!mimeType.contains("html", ignoreCase = true)) return html
-    if (html.contains("<base", ignoreCase = true)) return html
+    if (HTML_BASE_REGEX.containsMatchIn(html)) return html
     val escapedBase = cleanBase
         .replace("&", "&amp;")
         .replace("\"", "&quot;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     val baseTag = "<base href=\"$escapedBase\">"
-    val headCloseIdx = html.indexOf("<head>", ignoreCase = true)
-    return if (headCloseIdx >= 0) {
-        val insertAt = headCloseIdx + "<head>".length
+    val headOpenMatch = HTML_HEAD_OPEN_REGEX.find(html)
+    return if (headOpenMatch != null) {
+        val insertAt = headOpenMatch.range.last + 1
         buildString(html.length + baseTag.length) {
             append(html, 0, insertAt)
             append(baseTag)
@@ -167,6 +202,11 @@ fun injectBaseUrlIntoHtml(
         "$baseTag$html"
     }
 }
+
+private val HTML_HEAD_OPEN_REGEX =
+    Regex("""<head(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+private val HTML_BASE_REGEX =
+    Regex("""<base\b""", RegexOption.IGNORE_CASE)
 
 /** Platform synchronization primitive for navigator command queuing. */
 internal interface WebViewLock {

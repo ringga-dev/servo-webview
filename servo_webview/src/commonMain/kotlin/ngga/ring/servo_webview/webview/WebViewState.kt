@@ -43,7 +43,9 @@ class WebViewState(
         internal set
 
     /** Active page zoom factor (`1.0f` = 100%). */
-    var zoom: Float by mutableFloatStateOf(settings.initialZoom.clampZoom())
+    var zoom: Float by mutableFloatStateOf(
+        if (settings.supportZoom) settings.initialZoom.clampZoom() else 1.0f,
+    )
         internal set
 
     /** Whether backward history navigation is available. */
@@ -68,9 +70,12 @@ class WebViewState(
     /** Human-readable name of the active engine. */
     val engineName: String = currentWebEngineName()
 
-    /** Clears the last recorded error. */
+    /** Clears the last recorded error and returns an errored view to [WebViewLoadingState.Idle]. */
     fun clearError() {
         lastError = null
+        if (loadingState == WebViewLoadingState.Error) {
+            loadingState = WebViewLoadingState.Idle
+        }
     }
 }
 

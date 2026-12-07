@@ -12,11 +12,13 @@ Cross-platform inline **WebView** library for **Kotlin Multiplatform** and **Com
 
 | Target | `WebEngineType` | `engineName` | Underlying Engine & Highlights |
 | --- | --- | --- | --- |
-| **Android** | `ANDROID_WEBVIEW` | `"Android WebView"` | `android.webkit.WebView` via `AndroidView`, URL / HTML / `file://`, JS bridge (`window.servoWebView`), user scripts, console & URL interception, ProGuard/R8 consumer rules |
-| **iOS** | `IOS_WKWEBVIEW` | `"Apple WKWebView"` | `WebKit.WKWebView` via `UIKitView`, URL / HTML / `file://`, `WKScriptMessageHandler`, `WKUserScript`, console forwarding, navigation policy |
-| **JVM (Desktop)** | `SERVO` | `"Servo Browser Engine"` | Embedded **Servo Browser Engine (`v0.8.0`)** via in-process Rust JNI (`servo_webview_jni`) with `Canvas` rendering & automatic prebuilt `servoshell` fallback (`windows-x86_64`, `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`) — **zero Rust build required** |
-| **Web (JS)** | `WEB_IFRAME` | `"Browser WebView"` | HTML `<iframe>` integration with `src` / `srcdoc`, `window.servoWebView.postMessage`, zoom, and scroll support |
-| **Web (Wasm)** | `WEB_IFRAME` | `"Browser WebView"` | Lightweight Compose target compatibility wrapper (`WasmWebViewController`) |
+| **Android** | `ANDROID_WEBVIEW` | `"Android WebView"` | `android.webkit.WebView` via `AndroidView`, URL / HTML / `file://`, JS bridge (`window.servoWebView`), user scripts (`WebViewCompat` `DOCUMENT_START_SCRIPT` + fallback), console & URL interception, ProGuard/R8 consumer rules |
+| **iOS** | `IOS_WKWEBVIEW` | `"Apple WKWebView"` | `WebKit.WKWebView` via `UIKitView`, URL / HTML / `file://`, `WKScriptMessageHandler`, `WKUserScript`, console forwarding, `pageZoom`, navigation policy |
+| **JVM (Desktop)** | `SERVO` | `"Servo Browser Engine"` | Embedded **Servo Browser Engine (`v0.8.0`)** via in-process Rust JNI (`servo_webview_jni`) with `Canvas` rendering & prebuilt `servoshell` fallback (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`) |
+| **Web (JS)** | `WEB_IFRAME` | `"Browser WebView"` | HTML `<iframe>` integration with `src` / `srcdoc`, `window.servoWebView.postMessage`, zoom, and scroll (subject to browser same-origin policy) |
+| **Web (Wasm)** | `WEB_IFRAME` | `"Browser WebView"` | Basic HTML `<iframe>` integration with `src` / `srcdoc`, JS bridge, zoom, and scroll (subject to browser same-origin policy) |
+
+> See [servo_webview/CAPABILITY_MATRIX.md](./servo_webview/CAPABILITY_MATRIX.md) for the exact per-platform capability breakdown.
 
 ---
 
@@ -43,7 +45,7 @@ Add the dependency to your `commonMain` source set in `build.gradle.kts`:
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("io.github.ringga-dev:servo_webview:0.1.0")
+            implementation("io.github.ringga-dev:servo_webview:0.1.1")
         }
     }
 }
@@ -66,8 +68,10 @@ dependencyResolutionManagement {
 Then add the dependency in `commonMain`:
 
 ```kotlin
-implementation("com.github.ringga-dev:servo-webview:0.1.0")
+implementation("com.github.ringga-dev:servo-webview:v0.1.1")
 ```
+
+> **Note (JitPack & Desktop JVM):** JitPack builds Kotlin artifacts from source, while gitignored native runtimes (`servo_webview/prebuilt/` and `servo_webview/src/jvmMain/resources/native/`) are not in a raw source checkout. For Desktop JVM, either use the Maven Central / GitHub Packages / GitHub Release artifacts (which bundle native JNI binaries), let `ServoNativeLoader` download the matching release binary automatically, or provision a local build via `:servo_webview:buildServoNative`.
 
 ### 3. Local Maven (`mavenLocal()`)
 
@@ -77,7 +81,7 @@ implementation("com.github.ringga-dev:servo-webview:0.1.0")
    ```
 2. Add `mavenLocal()` to `settings.gradle.kts` in your consuming project, then add:
    ```kotlin
-   implementation("io.github.ringga-dev:servo_webview:0.1.0")
+   implementation("io.github.ringga-dev:servo_webview:0.1.1")
    ```
 
 > **Note (Android):** `servo_webview` already declares `<uses-permission android:name="android.permission.INTERNET" />` in its library manifest, which merges automatically into your app manifest.
@@ -413,6 +417,8 @@ fun AdvancedControlsSample() {
 - `addUserScript(script)` / `addUserScript(source, injectionTime)`
 - `evaluateJavaScript(script, onResult)` / `injectScript(script, onResult)` / `suspend evaluateJavaScriptAsync(script)`
 
+> **Note on `evaluateJavaScript`:** Return values are currently platform-specific `String?` representations rather than a unified JSON format across every backend. See [servo_webview/CAPABILITY_MATRIX.md](./servo_webview/CAPABILITY_MATRIX.md) for details.
+
 ### `WebViewSettings` Options
 
 | Property | Default | Description |
@@ -433,18 +439,33 @@ fun AdvancedControlsSample() {
 
 ## Desktop (JVM) Servo Native Runtimes
 
-The JVM target works **out of the box** without requiring Rust, Cargo, or NDK installed:
-
-- **Windows (`x86_64`)**: Precompiled in-process JNI library (`servo_webview_jni.dll`) is bundled in `servo_webview/src/jvmMain/resources/native/windows-x86_64/`.
-- **Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`)**: Prebuilt Servo runtimes are included in `servo_webview/prebuilt/`.
+- **Packaged / Release builds**: Precompiled JNI binaries (`servo_webview_jni.dll`, `libservo_webview_jni.so`, `libservo_webview_jni.dylib`) are packaged in `servo_webview/src/jvmMain/resources/native/<platform>/` by CI releases, with automatic download fallback from GitHub Releases if absent (`servo.auto.download=false` disables auto-download).
+- **Prebuilt fallback**: If a prebuilt `servoshell` runtime is placed in `servo_webview/prebuilt/<platform>/`, `ServoPrebuiltLocator` uses it automatically.
 - **Optional Runtime Overrides**:
   - `servo.native.path` / `SERVO_NATIVE_PATH` — Custom path to `servo_webview_jni` shared library.
   - `servo.bin.path` / `SERVO_BIN_PATH` — Custom path to prebuilt `servoshell` / `servo` executable.
-  - `servo.auto.download=false` — Disable automatic runtime download fallback if binaries are absent.
-- **Rebuilding the Rust JNI Library Locally** *(optional, for contributors modifying `servo_webview/native`)*:
+  - `servo.auto.download=false` — Disable automatic runtime download fallback.
+- **Rebuilding the Rust JNI Library Locally** *(optional, requires JDK 21, Rust, and platform C/C++ toolchain)*:
   ```bash
   ./gradlew :servo_webview:buildServoNative
   ```
+
+---
+
+## CI/CD & Releasing from `master`
+
+All CI checks and releases run directly from the **`master`** branch — no separate release branches are required:
+
+- **Continuous Integration ([.github/workflows/ci.yml](./.github/workflows/ci.yml))**: Runs on every push and pull request to `master` to verify Android host tests, JVM tests, JS/Wasm compilation, Android debug APK build, Rust JNI build, and iOS compilation.
+- **Native Matrix ([.github/workflows/build-servo-native.yml](./.github/workflows/build-servo-native.yml))**: Builds cross-platform `servo_webview_jni` binaries (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`) when `servo_webview/native/**` changes on `master`.
+- **Release & Publish ([.github/workflows/publish-library.yml](./.github/workflows/publish-library.yml))**:
+  - **Option A (Tag from `master`)**:
+    ```bash
+    git checkout master
+    git tag v0.1.2
+    git push origin v0.1.2
+    ```
+  - **Option B (One-click from GitHub Actions on `master`)**: Run **Publish servo_webview Library** via `workflow_dispatch` on `master`, specify `version` (e.g. `0.1.2`), and keep `create_github_release` enabled.
 
 ---
 
@@ -478,7 +499,7 @@ The JVM target works **out of the box** without requiring Rust, Cargo, or NDK in
 
 ---
 
-## Project Structure
+## Project Structure & Docs
 
 - [servo_webview/](./servo_webview) — Core Kotlin Multiplatform WebView library & Rust JNI Servo bridge (`servo_webview/native`)
 - [shared/](./shared) — Shared Compose Multiplatform sample UI (`App.kt`)
@@ -486,6 +507,10 @@ The JVM target works **out of the box** without requiring Rust, Cargo, or NDK in
 - [desktopApp/](./desktopApp) — JVM Desktop sample application
 - [iosApp/](./iosApp) — iOS Xcode project
 - [webApp/](./webApp) — Web (JS / Wasm) sample application
+- [servo_webview/CAPABILITY_MATRIX.md](./servo_webview/CAPABILITY_MATRIX.md) — Detailed feature & backend support matrix
+- [CHANGELOG.md](./CHANGELOG.md) — Release notes & migration history
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — Contribution guidelines & PR checklist
+- [SECURITY.md](./SECURITY.md) — Security policy & reporting
 
 ---
 
@@ -497,11 +522,11 @@ Thanks to everyone helping build and improve **ServoWebView**!
 
 [![Contributors](https://contrib.rocks/image?repo=ringga-dev/servo-webview)](https://github.com/ringga-dev/servo-webview/graphs/contributors)
 
-Contributions are welcome! Feel free to open an issue or submit a pull request:
+Contributions are welcome! Read [CONTRIBUTING.md](./CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), then:
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feat/my-feature`)
 3. Commit your changes and push to your fork
-4. Open a Pull Request
+4. Open a Pull Request targeting `master`
 
 ---
 
@@ -517,4 +542,4 @@ If this project helps yours, consider supporting development with a coffee:
 
 ## License
 
-Licensed under the [Mozilla Public License Version 2.0](./LICENSE).
+Licensed under the [Mozilla Public License Version 2.0](./LICENSE). See [NOTICE](./NOTICE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for upstream and third-party notices.

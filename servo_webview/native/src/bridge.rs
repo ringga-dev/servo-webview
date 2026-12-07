@@ -245,6 +245,7 @@ pub struct BridgeDelegate {
     pub animating: Cell<bool>,
     pub initial_ready: Cell<bool>,
     pub intercept_navigation: bool,
+    pub enable_message_bridge: bool,
 }
 
 impl WebViewDelegate for BridgeDelegate {
@@ -291,9 +292,13 @@ impl WebViewDelegate for BridgeDelegate {
     }
 
     fn show_console_message(&self, _webview: WebView, level: ConsoleLogLevel, message: String) {
-        if let Some(payload) = message.strip_prefix(MESSAGE_BRIDGE_PREFIX) {
-            self.bridge.notify_message(payload);
-            return;
+        // Route only payloads produced when the bridge shim was injected. When disabled,
+        // a page writing this prefix to console must not forge page→app messages.
+        if self.enable_message_bridge {
+            if let Some(payload) = message.strip_prefix(MESSAGE_BRIDGE_PREFIX) {
+                self.bridge.notify_message(payload);
+                return;
+            }
         }
         let level_code = match level {
             ConsoleLogLevel::Log | ConsoleLogLevel::Dir | ConsoleLogLevel::Table => 0,

@@ -5,7 +5,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.runBlocking
 
 class WebViewStateAndNavigatorTest {
     @Test
@@ -35,6 +34,66 @@ class WebViewStateAndNavigatorTest {
         assertEquals("<html><head><base href=\"https://example.com/\"><title>A</title></head><body></body></html>", injected)
         val untouched = injectBaseUrlIntoHtml("<head><base href=\"https://other.com/\"></head>", "https://example.com/")
         assertEquals("<head><base href=\"https://other.com/\"></head>", untouched)
+    }
+
+    @Test
+    fun normalizeRawFilePathsPercentEncodesEachSegment() {
+        assertEquals(
+            "file:///C:/temp/My%20File.html",
+            normalizeFilePathToUri("C:\\temp\\My File.html"),
+        )
+        assertEquals(
+            "file:///tmp/a%20b/%23%3F%25%26%27/%CE%B4%F0%9F%98%80.html",
+            normalizeFilePathToUri("/tmp/a b/#?%&'/δ😀.html"),
+        )
+        assertEquals(
+            "file:///C:/temp/a%23b%3Fc%25d",
+            normalizeFilePathToUri("C:\\temp\\a#b?c%d"),
+        )
+        assertEquals("file:///a%20b", normalizeFilePathToUri("a b"))
+    }
+
+    @Test
+    fun baseInjectionFindsHeadWithAttributesAndAvoidsTagSubstrings() {
+        val injected = injectBaseUrlIntoHtml(
+            "<html><head lang=\"en\"><title>A</title></head><body></body></html>",
+            "https://example.com/",
+        )
+        assertEquals(
+            "<html><head lang=\"en\"><base href=\"https://example.com/\"><title>A</title></head><body></body></html>",
+            injected,
+        )
+        val multilineHead = injectBaseUrlIntoHtml(
+            "<head\n  lang=\"en\">x</head>",
+            "https://example.com/",
+        )
+        assertEquals("<head\n  lang=\"en\"><base href=\"https://example.com/\">x</head>", multilineHead)
+        val basefont = injectBaseUrlIntoHtml(
+            "<head><basefont></head>",
+            "https://example.com/",
+        )
+        assertEquals("<head><base href=\"https://example.com/\"><basefont></head>", basefont)
+    }
+
+    @Test
+    fun supportZoomControlsInitialZoomAndClearErrorResetsErrorState() {
+        val noZoom = WebViewState(
+            WebViewContent.Url("https://example.com"),
+            WebViewSettings(supportZoom = false, initialZoom = 2f),
+        )
+        assertEquals(1f, noZoom.zoom)
+        val zoomed = WebViewState(
+            WebViewContent.Url("https://example.com"),
+            WebViewSettings(supportZoom = true, initialZoom = 2f),
+        )
+        assertEquals(2f, zoomed.zoom)
+
+        val state = WebViewState(WebViewContent.Url("https://example.com"))
+        state.lastError = WebViewError(code = -1, description = "failed")
+        state.loadingState = WebViewLoadingState.Error
+        state.clearError()
+        assertEquals(WebViewLoadingState.Idle, state.loadingState)
+        assertEquals(null, state.lastError)
     }
 
     @Test
@@ -133,8 +192,7 @@ class WebViewStateAndNavigatorTest {
 
         navigator.goBack()
         navigator.goForward()
-        val asyncResult = runBlocking { navigator.evaluateJavaScriptAsync("document.title") }
-        assertEquals("Example", asyncResult)
+        // `evaluateJavaScriptAsync` coverage is in JVM test; `runBlocking` is unavailable on JS/Wasm.
         assertTrue(recordedCalls.contains("back"))
         assertTrue(recordedCalls.contains("forward"))
     }

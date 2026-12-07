@@ -198,7 +198,7 @@ class JvmServoEngineTest {
             // Verify UserContentManager injected initial script & message bridge + console logging
             ServoNativeBridge.nativeEvaluateJavaScript(handle, "window.__userScriptValue", 1L)
             assertTrue(userScriptLatch.await(10, TimeUnit.SECONDS))
-            assertEquals("injected-ok", userScriptRef.get())
+            assertEquals("\"injected-ok\"", userScriptRef.get())
             assertTrue(bridgeLatch.await(5, TimeUnit.SECONDS), "JS postMessage should reach onMessage")
             assertEquals("hello-from-servo", bridgeMessageRef.get())
             assertTrue(consoleLatch.await(5, TimeUnit.SECONDS), "console.warn should reach onConsoleMessage")
@@ -214,12 +214,19 @@ class JvmServoEngineTest {
             assertTrue(jsResultLatch.await(10, TimeUnit.SECONDS), "Click JS eval should complete")
             assertEquals("1", jsResultRef.get(), "JNI click should increment window.__clicks")
 
-            // Wheel scroll (negative Y in Servo WheelMode::DeltaPixel scrolls down)
+            // Wheel scroll (negative Y in Servo WheelMode::DeltaPixel scrolls down).
+            // Poll actual scroll state rather than assuming one fixed sleep is enough on every OS.
             ServoNativeBridge.nativeSendWheel(handle, 0f, -200f, 300f, 300f)
-            Thread.sleep(200)
-            ServoNativeBridge.nativeEvaluateJavaScript(handle, "window.scrollY", 3L)
-            assertTrue(scrollJsLatch.await(10, TimeUnit.SECONDS), "Scroll JS eval should complete")
-            val sy = scrollYRef.get()?.toDoubleOrNull() ?: 0.0
+            var sy = 0.0
+            for (attempt in 0 until 30) {
+                Thread.sleep(50)
+                ServoNativeBridge.nativeEvaluateJavaScript(handle, "window.scrollY", 3L)
+                if (attempt == 0) {
+                    assertTrue(scrollJsLatch.await(10, TimeUnit.SECONDS), "Scroll JS eval should complete")
+                }
+                sy = scrollYRef.get()?.toDoubleOrNull() ?: 0.0
+                if (sy > 0.0) break
+            }
             println("JNI Servo scrollY after wheel(-200f) = $sy")
             assertTrue(sy > 0.0, "Expected window.scrollY > 0 after wheel(-200f), got $sy")
 
@@ -238,10 +245,10 @@ class JvmServoEngineTest {
             assertTrue(fileLoadLatch.await(15, TimeUnit.SECONDS), "Local file load should complete")
             ServoNativeBridge.nativeEvaluateJavaScript(handle, "document.title", 4L)
             assertTrue(fileTitleLatch.await(10, TimeUnit.SECONDS), "File title JS eval should complete")
-            assertEquals("Local File Loaded", fileTitleRef.get())
+            assertEquals("\"Local File Loaded\"", fileTitleRef.get())
             ServoNativeBridge.nativeEvaluateJavaScript(handle, "window.__runtimeAdded", 5L)
             assertTrue(runtimeScriptLatch.await(10, TimeUnit.SECONDS), "Dynamic user script eval should complete")
-            assertEquals("dynamic-ok", runtimeScriptRef.get())
+            assertEquals("\"dynamic-ok\"", runtimeScriptRef.get())
         } finally {
             ServoNativeBridge.nativeDestroyEngine(handle)
         }

@@ -4,10 +4,12 @@ Kotlin Multiplatform & Compose Multiplatform WebView library (`io.github.ringga-
 
 | Target | Engine | Highlights |
 | --- | --- | --- |
-| **Android** | `android.webkit.WebView` | Inline `AndroidView`, URL / HTML / `file://`, JS bridge (`window.servoWebView`), user scripts, console & URL interception, ProGuard/R8 consumer keep rules |
-| **iOS** | `WebKit.WKWebView` | Inline `UIKitView`, URL / HTML / `file://`, `WKScriptMessageHandler`, `WKUserScript`, navigation policy |
+| **Android** | `android.webkit.WebView` | Inline `AndroidView`, URL / HTML / `file://`, JS bridge (`window.servoWebView`), user scripts (`WebViewCompat` + fallback), console & URL interception, ProGuard/R8 consumer keep rules |
+| **iOS** | `WebKit.WKWebView` | Inline `UIKitView`, URL / HTML / `file://`, `WKScriptMessageHandler`, `WKUserScript`, `pageZoom`, navigation policy |
 | **JVM (Desktop)** | **Servo Browser Engine** (`v0.8.0`) | In-process Rust JNI engine (`windows` / `linux` / `macos`) with single-copy `Canvas` rendering + automatic prebuilt runtime fallback |
-| **JS / Wasm** | HTML `<iframe>` fallback | Lightweight web target compatibility |
+| **JS / WasmJS** | HTML `<iframe>` | Lightweight iframe rendering, JS bridge, console & navigation checks where browser same-origin policy permits |
+
+See [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md) for the detailed per-platform feature status.
 
 ## Features
 
@@ -17,16 +19,16 @@ Kotlin Multiplatform & Compose Multiplatform WebView library (`io.github.ringga-
   - `navigator.injectScript(...)` & `suspend navigator.evaluateJavaScriptAsync(...)`
   - JS-to-Kotlin messaging via `window.servoWebView.postMessage(...)` -> `onMessage`
 - Console forwarding (`onConsoleMessage`) and navigation interception (`onShouldOverrideUrl`)
-- Programmatic controls: `reload`, `goBack`, `goForward`, `setZoom`, `scrollBy`, `scrollTo`
+- Programmatic controls: `reload`, `stopLoading`, `goBack`, `goForward`, `setZoom`, `scrollBy`, `scrollTo`
 
 ## Installation
 
 ### JitPack
 
-Add JitPack to `settings.gradle.kts` (`maven("https://jitpack.io")`) and depend on this repository tag (no Rust/NDK/Cargo build needed on user machines thanks to `jitpack.yml` and prebuilt binaries in the repo):
+Add JitPack to `settings.gradle.kts` (`maven("https://jitpack.io")`) and depend on this repository tag. Note that a raw source checkout does not include gitignored `servo_webview/prebuilt/` or native JNI libraries (`ServoNativeLoader` can auto-download matching release binaries from GitHub Releases at runtime, or you can use Maven Central / GitHub Packages):
 
 ```kotlin
-implementation("com.github.ringga-dev:servo-webview:0.1.0")
+implementation("com.github.ringga-dev:servo-webview:v0.1.1")
 ```
 
 ### Local Maven (`mavenLocal()`)
@@ -37,27 +39,27 @@ implementation("com.github.ringga-dev:servo-webview:0.1.0")
    ```
 2. Enable `mavenLocal()` in your consuming project's `settings.gradle.kts`, then add to `commonMain`:
    ```kotlin
-   implementation("io.github.ringga-dev:servo_webview:0.1.0")
+   implementation("io.github.ringga-dev:servo_webview:0.1.1")
    ```
 
-### GitHub Packages & Maven Central CI/CD Release
+### GitHub Packages & Maven Central CI/CD Release (from `master`)
 
-Workflow [.github/workflows/publish-library.yml](../.github/workflows/publish-library.yml) merilis library sekaligus ke **GitHub Packages**, **Maven Central (`central.sonatype.com`)**, dan **GitHub Release** (saat push tag `v*` atau manual `workflow_dispatch`).
+Workflow [.github/workflows/publish-library.yml](../.github/workflows/publish-library.yml) releases the library directly from `master` to **GitHub Packages**, **Maven Central (`central.sonatype.com`)**, and **GitHub Release** — either when pushing a `v*` tag from `master` or via manual `workflow_dispatch` on `master`.
 
-Siapkan GitHub Repository Secrets berikut agar rilis ke Maven Central & GPG signing berjalan otomatis:
-- `CENTRAL_PORTAL_USERNAME` & `CENTRAL_PORTAL_PASSWORD`: User Token dari `https://central.sonatype.com/account` -> *Generate User Token*
+Configure the following GitHub Repository Secrets for Maven Central & GPG signing:
+- `CENTRAL_PORTAL_USERNAME` & `CENTRAL_PORTAL_PASSWORD`: User Token from `https://central.sonatype.com/account` -> *Generate User Token*
 - `SIGNING_KEY`: ASCII-armored PGP private key (`gpg --armor --export-secret-keys <KEY_ID>`)
-- `SIGNING_PASSWORD`: Passphrase PGP key (atau kosongkan jika tanpa passphrase)
-- `SIGNING_KEY_ID` *(opsional)*: 8-karakter akhir key ID
+- `SIGNING_PASSWORD`: PGP key passphrase (or empty if none)
+- `SIGNING_KEY_ID` *(optional)*: Last 8 characters of the key ID
 
-*(Opsional)* Namespace default sudah disetel ke `io.github.ringga-dev`. Jika ingin menggantinya di CI, atur Repository Variable `POM_GROUP` di GitHub Settings -> *Variables*, lalu push tag misalnya `git tag v0.1.0 && git push origin v0.1.0`.
+*(Optional)* Default namespace is `io.github.ringga-dev`. To override in CI, set Repository Variable `POM_GROUP` in GitHub Settings -> *Variables*, then push a tag from `master` (e.g. `git tag v0.1.2 && git push origin v0.1.2`) or run `workflow_dispatch` on `master`.
 
-Publish manual ke GitHub Packages secara lokal:
+Manual local publish to GitHub Packages:
 ```bash
 ./gradlew :servo_webview:publishAllPublicationsToGitHubPackagesRepository
 ```
 
-Generate bundle lokal untuk upload manual ke `https://central.sonatype.com/publishing`:
+Generate a local bundle for manual upload to `https://central.sonatype.com/publishing`:
 ```bash
 ./gradlew :servo_webview:packageCentralBundle
 ```
@@ -83,10 +85,19 @@ Box(modifier = Modifier.fillMaxSize()) {
 
 ## Multi-OS Native Runtimes & CI Release
 
-- Prebuilt Windows JNI library (`windows-x86_64/servo_webview_jni.dll`) is bundled in `servo_webview/src/jvmMain/resources/native/`.
-- Automated cross-platform CI workflows build Linux, macOS, and Windows JNI binaries and publish the library:
+- Prebuilt Windows/Linux/macOS JNI binaries are built automatically by CI and packaged into `servo_webview/src/jvmMain/resources/native/<platform>/` during release builds.
+- Automated workflows:
+  - [ci.yml](../.github/workflows/ci.yml)
   - [build-servo-native.yml](../.github/workflows/build-servo-native.yml)
   - [publish-library.yml](../.github/workflows/publish-library.yml)
+
+## Capability, Contribution & Security
+
+- [Capability Matrix](./CAPABILITY_MATRIX.md)
+- [Contributing](../CONTRIBUTING.md)
+- [Code of Conduct](../CODE_OF_CONDUCT.md)
+- [Security Policy](../SECURITY.md)
+- [Changelog](../CHANGELOG.md)
 
 ## Contributors
 
@@ -104,4 +115,4 @@ If this project helps yours, consider supporting development with a coffee:
 
 ## License
 
-Licensed under the [Mozilla Public License Version 2.0](../LICENSE).
+Licensed under the [Mozilla Public License Version 2.0](../LICENSE). See [NOTICE](../NOTICE) and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for upstream and third-party notices.
