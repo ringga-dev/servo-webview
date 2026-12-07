@@ -79,6 +79,13 @@ kotlin {
     }
 }
 
+tasks.named<Test>("jvmTest") {
+    testLogging {
+        showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
 tasks.named<Jar>("jvmJar") {
     from(rootProject.file("LICENSE")) {
         into("META-INF")
