@@ -26,7 +26,7 @@ Kotlin Multiplatform & Compose Multiplatform WebView library (`io.github.ringga-
 Add JitPack to `settings.gradle.kts` (`maven("https://jitpack.io")`) and depend on this repository tag (no Rust/NDK/Cargo build needed on user machines thanks to `jitpack.yml` and prebuilt binaries in the repo):
 
 ```kotlin
-implementation("com.github.<owner>:<repo>:0.1.0")
+implementation("com.github.ringga-dev:servo-webview:0.1.0")
 ```
 
 ### Local Maven (`mavenLocal()`)
@@ -87,6 +87,20 @@ Box(modifier = Modifier.fillMaxSize()) {
 - Automated cross-platform CI workflows build Linux, macOS, and Windows JNI binaries and publish the library:
   - [build-servo-native.yml](../.github/workflows/build-servo-native.yml)
   - [publish-library.yml](../.github/workflows/publish-library.yml)
+
+## Contributors
+
+- **[ringga-dev](https://github.com/ringga-dev)** — Creator & Maintainer
+
+[![Contributors](https://contrib.rocks/image?repo=ringga-dev/servo-webview)](https://github.com/ringga-dev/servo-webview/graphs/contributors)
+
+## ☕ Donate
+
+If this project helps yours, consider supporting development with a coffee:
+
+**Trakteer**
+
+👉 https://trakteer.id/ringga_dev/gift
 
 ## License
 
