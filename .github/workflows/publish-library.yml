@@ -165,6 +165,13 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "group=$GROUP" >> "$GITHUB_OUTPUT"
 
+      - name: Accept Android SDK licenses and ensure gradlew executable
+        run: |
+          chmod +x gradlew
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Verify Android, JVM, Apple, and Web targets
         run: |
           ./gradlew :servo_webview:testAndroidHostTest :servo_webview:compileKotlinIosArm64 :servo_webview:compileKotlinJs :servo_webview:compileKotlinWasmJs :servo_webview:jvmTest -PPOM_VERSION="${{ steps.meta.outputs.version }}" -PPOM_GROUP="${{ steps.meta.outputs.group }}" --no-daemon --console=plain
