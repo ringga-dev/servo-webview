@@ -232,14 +232,25 @@ jobs:
           GROUP_PATH="$(echo "${{ steps.meta.outputs.group }}" | tr '.' '/')"
           VERSION="${{ steps.meta.outputs.version }}"
           CHECK_URL="https://maven.pkg.github.com/${{ github.repository }}/${GROUP_PATH}/servo_webview-android/${VERSION}/servo_webview-android-${VERSION}.pom"
-          HTTP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -u "${{ github.actor }}:${GITHUB_TOKEN}" "$CHECK_URL" || echo "000")
+          HTTP_STATUS=$(curl -sSL -o /dev/null -w "%{http_code}" -u "${{ github.actor }}:${GITHUB_TOKEN}" "$CHECK_URL" || echo "000")
           if [ "$HTTP_STATUS" = "200" ]; then
             echo "::notice::servo_webview ${VERSION} already exists on GitHub Packages (HTTP 200); skipping duplicate upload."
           else
+            set +e
+            LOG_FILE=$(mktemp)
             ./gradlew :servo_webview:publishAllPublicationsToGitHubPackagesRepository \
               -PPOM_VERSION="${VERSION}" \
               -PPOM_GROUP="${{ steps.meta.outputs.group }}" \
-              --no-daemon --console=plain
+              --no-daemon --console=plain 2>&1 | tee "$LOG_FILE"
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -ne 0 ]; then
+              if grep -q "Received status code 409 from server: Conflict" "$LOG_FILE"; then
+                echo "::warning::GitHub Packages returned 409 Conflict for ${VERSION} (already published); continuing release."
+              else
+                exit "$RC"
+              fi
+            fi
           fi
 
       - name: Build signed Maven Central bundle
@@ -267,7 +278,7 @@ jobs:
           GROUP_PATH="$(echo "${{ steps.meta.outputs.group }}" | tr '.' '/')"
           VERSION="${{ steps.meta.outputs.version }}"
           REPO1_URL="https://repo1.maven.org/maven2/${GROUP_PATH}/servo_webview/${VERSION}/servo_webview-${VERSION}.pom"
-          REPO1_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" "$REPO1_URL" || echo "000")
+          REPO1_STATUS=$(curl -sSL -o /dev/null -w "%{http_code}" "$REPO1_URL" || echo "000")
           if [ "$REPO1_STATUS" = "200" ]; then
             echo "::notice::servo_webview ${VERSION} already exists on Maven Central (HTTP 200); skipping duplicate upload."
             exit 0
