@@ -229,10 +229,18 @@ jobs:
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
           SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
         run: |
-          ./gradlew :servo_webview:publishAllPublicationsToGitHubPackagesRepository \
-            -PPOM_VERSION="${{ steps.meta.outputs.version }}" \
-            -PPOM_GROUP="${{ steps.meta.outputs.group }}" \
-            --no-daemon --console=plain
+          GROUP_PATH="$(echo "${{ steps.meta.outputs.group }}" | tr '.' '/')"
+          VERSION="${{ steps.meta.outputs.version }}"
+          CHECK_URL="https://maven.pkg.github.com/${{ github.repository }}/${GROUP_PATH}/servo_webview-android/${VERSION}/servo_webview-android-${VERSION}.pom"
+          HTTP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -u "${{ github.actor }}:${GITHUB_TOKEN}" "$CHECK_URL" || echo "000")
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "::notice::servo_webview ${VERSION} already exists on GitHub Packages (HTTP 200); skipping duplicate upload."
+          else
+            ./gradlew :servo_webview:publishAllPublicationsToGitHubPackagesRepository \
+              -PPOM_VERSION="${VERSION}" \
+              -PPOM_GROUP="${{ steps.meta.outputs.group }}" \
+              --no-daemon --console=plain
+          fi
 
       - name: Build signed Maven Central bundle
         if: github.event_name == 'push' || inputs.publish_maven_central == true
@@ -256,6 +264,14 @@ jobs:
           CENTRAL_PORTAL_USERNAME: ${{ secrets.CENTRAL_PORTAL_USERNAME }}
           CENTRAL_PORTAL_PASSWORD: ${{ secrets.CENTRAL_PORTAL_PASSWORD }}
         run: |
+          GROUP_PATH="$(echo "${{ steps.meta.outputs.group }}" | tr '.' '/')"
+          VERSION="${{ steps.meta.outputs.version }}"
+          REPO1_URL="https://repo1.maven.org/maven2/${GROUP_PATH}/servo_webview/${VERSION}/servo_webview-${VERSION}.pom"
+          REPO1_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" "$REPO1_URL" || echo "000")
+          if [ "$REPO1_STATUS" = "200" ]; then
+            echo "::notice::servo_webview ${VERSION} already exists on Maven Central (HTTP 200); skipping duplicate upload."
+            exit 0
+          fi
           if [ -z "$CENTRAL_PORTAL_USERNAME" ] || [ -z "$CENTRAL_PORTAL_PASSWORD" ]; then
             echo "::error::CENTRAL_PORTAL_USERNAME and CENTRAL_PORTAL_PASSWORD secrets are required for central.sonatype.com publishing."
             exit 1
@@ -263,7 +279,7 @@ jobs:
           PUBLISHING_TYPE="${{ inputs.central_publishing_type || 'AUTOMATIC' }}"
           AUTH_TOKEN="$(printf '%s:%s' "$CENTRAL_PORTAL_USERNAME" "$CENTRAL_PORTAL_PASSWORD" | base64 | tr -d '\r\n')"
           DEPLOYMENT_ID=$(curl --fail-with-body -sS -X POST \
-            "https://central.sonatype.com/api/v1/publisher/upload?name=servo_webview-${{ steps.meta.outputs.version }}&publishingType=${PUBLISHING_TYPE}" \
+            "https://central.sonatype.com/api/v1/publisher/upload?name=servo_webview-${VERSION}&publishingType=${PUBLISHING_TYPE}" \
             -H "Authorization: Bearer ${AUTH_TOKEN}" \
             -F "bundle=@servo_webview/build/distributions/central-bundle.zip")
           echo "Maven Central deployment ID: $DEPLOYMENT_ID"
