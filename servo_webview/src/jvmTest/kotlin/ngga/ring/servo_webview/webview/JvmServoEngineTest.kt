@@ -29,6 +29,16 @@ class JvmServoEngineTest {
     }
 
     @Test
+    fun jvmControllerDecodesJsonEncodedJsResults() {
+        val state = WebViewState(WebViewContent.Url("https://example.com"))
+        val controller = JvmServoController(state)
+        assertEquals("hello", canonicalizeJsonEncodedJsResult("\"hello\""))
+        assertEquals(null, canonicalizeJsonEncodedJsResult("null"))
+        controller.deliverJavaScriptResult(999L, "\"ignored\"", null)
+        assertEquals(null, state.lastError)
+    }
+
+    @Test
     fun jniServoSupportsHtmlFileScriptsBridgeConsoleZoomAndInput() {
         val loadResult = ServoNativeLoader.loadResult
         assertTrue(loadResult.isSuccess, "Expected JNI library to load, got: ${loadResult.exceptionOrNull()}")
@@ -198,8 +208,9 @@ class JvmServoEngineTest {
             // Verify UserContentManager injected initial script & message bridge + console logging
             ServoNativeBridge.nativeEvaluateJavaScript(handle, "window.__userScriptValue", 1L)
             assertTrue(userScriptLatch.await(10, TimeUnit.SECONDS))
-            // Canonical JS result contract: strings return their contents, unquoted.
-            assertEquals("injected-ok", userScriptRef.get())
+            // Native JNI returns JSON-encoded strings ("\"injected-ok\""); JvmServoController decodes
+            // via canonicalizeJsonEncodedJsResult so callers receive unquoted contents.
+            assertEquals("injected-ok", canonicalizeJsonEncodedJsResult(userScriptRef.get()))
             assertTrue(bridgeLatch.await(5, TimeUnit.SECONDS), "JS postMessage should reach onMessage")
             assertEquals("hello-from-servo", bridgeMessageRef.get())
             assertTrue(consoleLatch.await(5, TimeUnit.SECONDS), "console.warn should reach onConsoleMessage")
@@ -246,10 +257,10 @@ class JvmServoEngineTest {
             assertTrue(fileLoadLatch.await(15, TimeUnit.SECONDS), "Local file load should complete")
             ServoNativeBridge.nativeEvaluateJavaScript(handle, "document.title", 4L)
             assertTrue(fileTitleLatch.await(10, TimeUnit.SECONDS), "File title JS eval should complete")
-            assertEquals("Local File Loaded", fileTitleRef.get())
+            assertEquals("Local File Loaded", canonicalizeJsonEncodedJsResult(fileTitleRef.get()))
             ServoNativeBridge.nativeEvaluateJavaScript(handle, "window.__runtimeAdded", 5L)
             assertTrue(runtimeScriptLatch.await(10, TimeUnit.SECONDS), "Dynamic user script eval should complete")
-            assertEquals("dynamic-ok", runtimeScriptRef.get())
+            assertEquals("dynamic-ok", canonicalizeJsonEncodedJsResult(runtimeScriptRef.get()))
         } finally {
             ServoNativeBridge.nativeDestroyEngine(handle)
         }

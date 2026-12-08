@@ -65,7 +65,7 @@ private interface ServoInputSink {
     fun onKeyEvent(keyEvent: KeyEvent, pressed: Boolean)
 }
 
-private class JvmServoController(
+internal class JvmServoController(
     private val state: WebViewState,
 ) : WebViewPlatformController {
     @Volatile
@@ -237,7 +237,7 @@ private class JvmServoController(
                 state.lastError = WebViewError(-2, error, state.currentUrl)
                 runCatching { cb(null) }
             } else {
-                runCatching { cb(result) }
+                runCatching { cb(canonicalizeJsonEncodedJsResult(result)) }
             }
         }
     }

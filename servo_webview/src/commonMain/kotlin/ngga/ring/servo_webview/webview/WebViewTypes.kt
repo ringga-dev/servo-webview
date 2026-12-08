@@ -236,9 +236,10 @@ fun Float.clampZoom(): Float =
  * - JS `null`/`undefined`, a thrown error, or JavaScript being disabled → `null`,
  * - JS object/array → JSON text.
  *
- * Android's `WebView.evaluateJavascript` natively returns JSON-encoded text
- * (strings quoted, `null` as the literal `"null"`), so Android results are
- * decoded through this function; the other backends produce this form directly.
+ * Android's `WebView.evaluateJavascript` and JVM JNI's `format_js_value`
+ * return JSON-encoded text (strings quoted, `null` as the literal `"null"`),
+ * so those results are decoded through this function; the other backends
+ * produce this form directly.
  */
 internal fun canonicalizeJsonEncodedJsResult(raw: String?): String? {
     if (raw == null) return null
