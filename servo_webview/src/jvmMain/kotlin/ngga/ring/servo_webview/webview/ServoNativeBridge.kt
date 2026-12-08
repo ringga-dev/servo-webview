@@ -37,24 +37,11 @@ internal object ServoNativeLoader {
 
         val (osDir, fileName) = platformLibrarySpec()
 
-        val directCandidates = buildList {
-            var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-            repeat(5) {
-                dir?.let { base ->
-                    add(File(base, "servo_webview/src/jvmMain/resources/native/$osDir/$fileName"))
-                    add(File(base, "src/jvmMain/resources/native/$osDir/$fileName"))
-                    add(File(base, "servo_webview/native/target/release/$fileName"))
-                    add(File(base, "native/target/release/$fileName"))
-                }
-                dir = dir?.parentFile
-            }
-        }
-        for (candidate in directCandidates) {
-            if (candidate.isFile) {
-                val loaded = runCatching { System.load(candidate.absolutePath) }
-                if (loaded.isSuccess) return loaded
-            }
-        }
+        // Deliberately no working-directory search: loading a native library
+        // found relative to the process CWD would let any writable directory
+        // the app happens to start in plant code. Supported locations are the
+        // explicit servo.native.path/SERVO_NATIVE_PATH override above, the
+        // packaged jar resource, and the per-user cache directory below.
 
         val resourcePath = "/native/$osDir/$fileName"
         val resourceUrl = ServoNativeLoader::class.java.getResource(resourcePath)
@@ -116,9 +103,49 @@ internal object ServoNativeLoader {
             if (response.statusCode() !in 200..299) {
                 error("Failed to download Servo native runtime ($url): HTTP ${response.statusCode()}")
             }
+            verifyNativeLibraryMagic(tempFile, osDir)
             Files.move(tempFile, destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
         } finally {
             Files.deleteIfExists(tempFile)
+        }
+    }
+
+    /**
+     * Sanity-checks a downloaded library before it is cached and loaded:
+     * the file must start with the platform's native binary magic
+     * (`MZ` for PE/Windows, `ELF` for Linux, Mach-O for macOS). This guards
+     * against truncated downloads and HTML error pages served with HTTP 200,
+     * which would otherwise be executed via [System.load]. It is an integrity
+     * sanity check, not a substitute for release signing/checksums.
+     */
+    private fun verifyNativeLibraryMagic(file: java.nio.file.Path, osDir: String) {
+        val header = ByteArray(4)
+        val read = Files.newInputStream(file).use { input -> input.read(header) }
+        require(read == 4 && Files.size(file) > 0L) {
+            "Downloaded Servo native library is empty or truncated for $osDir"
+        }
+        fun unsigned(index: Int): Int = header[index].toInt() and 0xFF
+        val valid = when {
+            osDir.startsWith("windows") -> unsigned(0) == 0x4D && unsigned(1) == 0x5A
+            osDir.startsWith("linux") ->
+                unsigned(0) == 0x7F && header[1] == 'E'.code.toByte() &&
+                    header[2] == 'L'.code.toByte() && header[3] == 'F'.code.toByte()
+
+            osDir.startsWith("macos") -> {
+                val machOMagics = listOf(
+                    intArrayOf(0xFE, 0xED, 0xFA, 0xCE),
+                    intArrayOf(0xFE, 0xED, 0xFA, 0xCF),
+                    intArrayOf(0xCE, 0xFA, 0xED, 0xFE),
+                    intArrayOf(0xCF, 0xFA, 0xED, 0xFE),
+                    intArrayOf(0xCA, 0xFE, 0xBA, 0xBE),
+                )
+                machOMagics.any { magic -> magic.indices.all { unsigned(it) == magic[it] } }
+            }
+
+            else -> true
+        }
+        require(valid) {
+            "Downloaded Servo native library failed integrity check (unexpected file header for $osDir)"
         }
     }
 

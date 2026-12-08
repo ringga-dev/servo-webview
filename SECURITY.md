@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are applied to the latest `v0.1.x` / `0.1.x`, especially `v0.1.1`, and `master`. Older `v0.1.0` receives best-effort fixes only. No other version is guaranteed.
+Security fixes are applied to the latest `v0.1.x` / `0.1.x`, especially `v0.1.2`, and `master`. Older `v0.1.0` / `v0.1.1` receive best-effort fixes only. No other version is guaranteed.
 
 ## Reporting a vulnerability
 

@@ -6,6 +6,7 @@ import androidx.compose.ui.window.ComposeViewport
 @OptIn(ExperimentalComposeUiApi::class)
 fun main() {
     ComposeViewport {
-        App()
+        // Sampel khusus web (bukan katalog shared): lihat WebSampleApp.
+        WebSampleApp()
     }
 }

@@ -78,6 +78,39 @@ data class WebViewConsoleMessage(
 
 /**
  * Configuration options applied when creating or updating a [ServoWebView].
+ *
+ * Platform support is not uniform; options a backend cannot honour are
+ * documented here instead of being silently accepted everywhere:
+ *
+ * - `domStorageEnabled`, `allowUniversalAccessFromFileUrls`: no verified
+ *   switch exists on iOS WKWebView or the JS/Wasm `<iframe>` backends. On JVM
+ *   they are not enforced by the Servo engine either. Android enforces all.
+ * - `javaScriptEnabled=false`: prevents host-side evaluation and user-script
+ *   injection on every backend, and is browser-enforced via the iframe
+ *   `sandbox` attribute on JS/Wasm. Inside the JVM Servo engine the page's
+ *   own scripts may still run; treat this flag as a host-evaluation gate
+ *   there, not as a sandbox.
+ * - `additionalHttpHeaders` (on state/`loadUrl`): applied on Android and iOS;
+ *   ignored on JVM and JS/Wasm because neither backend can attach headers to
+ *   an iframe/`loadUrl` navigation (never rely on it for authentication there).
+ * - `userAgent`: not applicable to sandboxed iframes on JS/Wasm.
+ * - `mediaPlaybackRequiresUserGesture`: Android and iOS only.
+ * - Popup windows (`target=_blank`/`window.open`), file choosers, and
+ *   JavaScript dialogs are not presented by the library beyond platform
+ *   defaults. On Android, file choosers open the system picker (and popup
+ *   requests are rejected with a console WARN); on iOS, popup requests are
+ *   rejected and JavaScript dialogs are dismissed, both reported via
+ *   `onConsoleMessage` (WARN) when a console callback is registered. JS/Wasm
+ *   iframes use native browser behaviour for file inputs.
+ *
+ * Security note on [enableMessageBridge]: when enabled, any page/frame that
+ * can reach `window.servoWebView.postMessage(...)` can deliver messages to
+ * the host `onMessage` callback. Only enable it for content you trust, or
+ * validate payloads (and, where possible, caller origin) in the callback.
+ * [bridgeAllowedOrigins] narrows accepted callers where the backend exposes
+ * an origin (Android WebMessageListener, iOS main-frame request, JS/Wasm
+ * `MessageEvent.origin`); it cannot be enforced on JVM or on the legacy
+ * Android bridge fallback.
  */
 data class WebViewSettings(
     val javaScriptEnabled: Boolean = true,
@@ -91,7 +124,76 @@ data class WebViewSettings(
     val backgroundColorArgb: Long = 0xFFFFFFFF,
     val enableMessageBridge: Boolean = true,
     val userScripts: List<WebViewUserScript> = emptyList(),
+    /**
+     * Origin rules for messages arriving through the message bridge.
+     *
+     * Supported rule forms: `"*"` (any origin, the default, preserving the
+     * historical behaviour), an exact origin (`"https://example.com"`), a
+     * host wildcard (`"*.example.com"`, any scheme), and a scheme-scoped host
+     * wildcard (`"https://"` followed by `"*.example.com"`: subdomains of the
+     * host over the given scheme). Origins are compared case-insensitively.
+     *
+     * Enforcement exists where the platform exposes a caller origin:
+     * Android `WebMessageListener` (the legacy fallback cannot enforce),
+     * iOS main-frame requests, and JS/Wasm `MessageEvent.origin` (opaque
+     * `"null"` origins of library-generated `srcdoc` documents always pass).
+     * The JVM backend receives no origin and therefore cannot enforce rules.
+     */
+    val bridgeAllowedOrigins: Set<String> = setOf("*"),
 )
+
+/**
+ * A download intercepted by the host WebView, delivered to
+ * `ServoWebView(onDownloadStart = ...)`.
+ *
+ * Fires on Android (download listener) and iOS (attachment response) when the
+ * page requests a download. JVM and JS/Wasm backends cannot intercept
+ * downloads, so the callback simply never fires there.
+ */
+data class WebViewDownloadStart(
+    val url: String,
+    val userAgent: String? = null,
+    val contentDisposition: String? = null,
+    val mimeType: String? = null,
+    val contentLength: Long = -1L,
+    val fileName: String? = null,
+)
+
+/**
+ * Returns true when [origin] (e.g. `"https://app.example.com:8443"`) matches
+ * at least one rule in [rules]; see [WebViewSettings.bridgeAllowedOrigins]
+ * for the supported rule forms. A blank origin matches only `"*"`.
+ */
+internal fun isOriginAllowedByRules(origin: String?, rules: Set<String>): Boolean {
+    if (rules.isEmpty()) return false
+    if (rules.contains("*")) return true
+    val normalizedOrigin = origin?.trim()?.lowercase()?.removeSuffix("/")?.takeIf { it.isNotEmpty() }
+        ?: return false
+    val originScheme = normalizedOrigin.substringBefore("://", missingDelimiterValue = "")
+    val originHost = normalizedOrigin.substringAfter("://", missingDelimiterValue = normalizedOrigin)
+        .substringBefore("/")
+        .substringBefore(":")
+    return rules.any { rawRule ->
+        val rule = rawRule.trim().lowercase().removeSuffix("/")
+        when {
+            rule == "*" -> true
+            rule == normalizedOrigin -> true
+            rule.startsWith("*.") -> {
+                val suffix = rule.removePrefix("*.")
+                originHost == suffix || originHost.endsWith(".$suffix")
+            }
+
+            rule.contains("://*.") -> {
+                val ruleScheme = rule.substringBefore("://")
+                val suffix = rule.substringAfter("://*.")
+                originScheme == ruleScheme &&
+                    (originHost == suffix || originHost.endsWith(".$suffix"))
+            }
+
+            else -> false
+        }
+    }
+}
 
 /**
  * Lifecycle state of the current page load.
@@ -115,8 +217,71 @@ data class WebViewError(
 const val WEBVIEW_MIN_ZOOM: Float = 0.25f
 const val WEBVIEW_MAX_ZOOM: Float = 5.0f
 
-/** Clamps a zoom factor to the supported `0.25f..5.0f` range. */
-fun Float.clampZoom(): Float = coerceIn(WEBVIEW_MIN_ZOOM, WEBVIEW_MAX_ZOOM)
+/**
+ * Clamps a zoom factor to the supported `0.25f..5.0f` range.
+ *
+ * Non-finite input is normalized instead of propagated: `NaN` becomes `1.0f`
+ * (a poisoned zoom would otherwise stick at every call site), while positive
+ * and negative infinity clamp to the nearest bound.
+ */
+fun Float.clampZoom(): Float =
+    if (isNaN()) 1.0f else coerceIn(WEBVIEW_MIN_ZOOM, WEBVIEW_MAX_ZOOM)
+
+/**
+ * Canonical form of a JavaScript evaluation result, identical on every
+ * platform backend:
+ *
+ * - JS `string` → its contents (no surrounding quotes),
+ * - JS `number`/`boolean` → plain text (`"42"`, `"true"`),
+ * - JS `null`/`undefined`, a thrown error, or JavaScript being disabled → `null`,
+ * - JS object/array → JSON text.
+ *
+ * Android's `WebView.evaluateJavascript` natively returns JSON-encoded text
+ * (strings quoted, `null` as the literal `"null"`), so Android results are
+ * decoded through this function; the other backends produce this form directly.
+ */
+internal fun canonicalizeJsonEncodedJsResult(raw: String?): String? {
+    if (raw == null) return null
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed == "null" || trimmed == "undefined") return null
+    if (!trimmed.startsWith("\"")) return trimmed
+    return decodeJsonStringLiteral(trimmed) ?: trimmed
+}
+
+/** Decodes a JSON string literal (including the surrounding quotes), or null if malformed. */
+private fun decodeJsonStringLiteral(literal: String): String? {
+    val out = StringBuilder(literal.length)
+    var i = 1
+    while (i < literal.length) {
+        when (val c = literal[i++]) {
+            '"' -> return out.toString()
+            '\\' -> {
+                if (i >= literal.length) return null
+                when (val esc = literal[i++]) {
+                    '"', '\\', '/' -> out.append(esc)
+                    'b' -> out.append('\b')
+                    'f' -> out.append('\u000C')
+                    'n' -> out.append('\n')
+                    'r' -> out.append('\r')
+                    't' -> out.append('\t')
+                    'u' -> {
+                        if (i + 4 > literal.length) return null
+                        val hex = literal.substring(i, i + 4)
+                        val codeUnit = hex.toIntOrNull(16) ?: return null
+                        // Appending UTF-16 code units also reassembles surrogate pairs.
+                        out.append(codeUnit.toChar())
+                        i += 4
+                    }
+
+                    else -> return null
+                }
+            }
+
+            else -> out.append(c)
+        }
+    }
+    return null
+}
 
 /**
  * Normalizes a local filesystem path (Windows, POSIX, or `file://` URI) into a standard `file://` URI.

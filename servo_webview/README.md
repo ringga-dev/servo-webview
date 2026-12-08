@@ -28,7 +28,7 @@ See [CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md) for the detailed per-platform
 Add JitPack to `settings.gradle.kts` (`maven("https://jitpack.io")`) and depend on this repository tag. Note that a raw source checkout does not include gitignored `servo_webview/prebuilt/` or native JNI libraries (`ServoNativeLoader` can auto-download matching release binaries from GitHub Releases at runtime, or you can use Maven Central / GitHub Packages):
 
 ```kotlin
-implementation("com.github.ringga-dev:servo-webview:v0.1.1")
+implementation("com.github.ringga-dev:servo-webview:v0.1.2")
 ```
 
 ### Local Maven (`mavenLocal()`)
@@ -39,7 +39,7 @@ implementation("com.github.ringga-dev:servo-webview:v0.1.1")
    ```
 2. Enable `mavenLocal()` in your consuming project's `settings.gradle.kts`, then add to `commonMain`:
    ```kotlin
-   implementation("io.github.ringga-dev:servo_webview:0.1.1")
+   implementation("io.github.ringga-dev:servo_webview:0.1.2")
    ```
 
 ### GitHub Packages & Maven Central CI/CD Release (from `master`)

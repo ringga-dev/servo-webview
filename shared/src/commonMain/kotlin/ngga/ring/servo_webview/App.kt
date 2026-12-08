@@ -1,130 +1,106 @@
 package ngga.ring.servo_webview
 
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.dp
-import ngga.ring.servo_webview.webview.ServoWebView
-import ngga.ring.servo_webview.webview.rememberWebViewNavigator
-import ngga.ring.servo_webview.webview.rememberWebViewState
+import ngga.ring.servo_webview.samples.BasicBrowserSample
+import ngga.ring.servo_webview.samples.ConsoleSample
+import ngga.ring.servo_webview.samples.DownloadSample
+import ngga.ring.servo_webview.samples.EngineAndUtilitiesSample
+import ngga.ring.servo_webview.samples.FileChooserSample
+import ngga.ring.servo_webview.samples.InterceptionAndErrorSample
+import ngga.ring.servo_webview.samples.JavaScriptSample
+import ngga.ring.servo_webview.samples.LifecycleSample
+import ngga.ring.servo_webview.samples.LoadFileSample
+import ngga.ring.servo_webview.samples.LoadHtmlSample
+import ngga.ring.servo_webview.samples.MessageBridgeSample
+import ngga.ring.servo_webview.samples.NavigationControlsSample
+import ngga.ring.servo_webview.samples.SampleDestination
+import ngga.ring.servo_webview.samples.SampleHome
+import ngga.ring.servo_webview.samples.SampleScaffold
+import ngga.ring.servo_webview.samples.SampleTheme
+import ngga.ring.servo_webview.samples.ServoSampleTheme
+import ngga.ring.servo_webview.samples.StateObservationSample
+import ngga.ring.servo_webview.samples.UserScriptSample
+import ngga.ring.servo_webview.samples.WebViewSettingsSample
+import ngga.ring.servo_webview.samples.ZoomAndScrollSample
 
+/**
+ * Entry point sample app (dipakai androidApp, desktopApp, webApp, dan iosApp).
+ *
+ * Menampilkan Home berisi katalog contoh, lalu satu halaman per fitur library
+ * (lihat [SampleDestination]). Navigasi sengaja manual berbasis state agar
+ * tidak perlu dependensi navigation library di commonMain.
+ */
 @Composable
 @Preview
 fun App() {
-    MaterialTheme {
-        val state = rememberWebViewState("https://servo.org")
-        val navigator = rememberWebViewNavigator()
-        var addressInput by remember { mutableStateOf("https://servo.org") }
+    val systemDark = isSystemInDarkTheme()
+    var isDarkTheme by remember(systemDark) { mutableStateOf(systemDark) }
 
-        LaunchedEffect(state.currentUrl) {
-            state.currentUrl?.let { addressInput = it }
-        }
+    ServoSampleTheme(darkTheme = isDarkTheme) {
+        var destination by remember { mutableStateOf<SampleDestination?>(null) }
+        var lifecycleNote by remember { mutableStateOf<String?>(null) }
 
-        Surface(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier
-                    .safeDrawingPadding()
-                    .fillMaxSize(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    TextButton(
-                        onClick = { navigator.goBack() },
-                        enabled = state.canGoBack,
-                    ) {
-                        Text("<")
-                    }
-                    TextButton(
-                        onClick = { navigator.goForward() },
-                        enabled = state.canGoForward,
-                    ) {
-                        Text(">")
-                    }
-                    TextButton(onClick = { navigator.reload() }) {
-                        Text("Reload")
-                    }
-                    OutlinedTextField(
-                        value = addressInput,
-                        onValueChange = { addressInput = it },
-                        singleLine = true,
-                        label = { Text(state.engineName) },
-                        modifier = Modifier.weight(1f),
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SampleTheme.colors.canvas)
+                .safeDrawingPadding(),
+        ) {
+            AnimatedContent(
+                targetState = destination,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "SampleNavigation",
+            ) { current ->
+                if (current == null) {
+                    SampleHome(
+                        onOpen = { destination = it },
+                        lifecycleNote = lifecycleNote,
+                        onClearLifecycleNote = { lifecycleNote = null },
+                        isDarkTheme = isDarkTheme,
+                        onToggleTheme = { isDarkTheme = !isDarkTheme },
                     )
-                    Button(
-                        onClick = {
-                            val normalized = if (
-                                addressInput.startsWith("http://") ||
-                                addressInput.startsWith("https://")
-                            ) {
-                                addressInput
-                            } else {
-                                "https://$addressInput"
-                            }
-                            navigator.loadUrl(normalized)
-                        },
+                } else {
+                    SampleScaffold(
+                        destination = current,
+                        onBack = { destination = null },
+                        isDarkTheme = isDarkTheme,
+                        onToggleTheme = { isDarkTheme = !isDarkTheme },
                     ) {
-                        Text("Go")
-                    }
-                }
-
-                if (state.isLoading) {
-                    LinearProgressIndicator(
-                        progress = { state.progress.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    ServoWebView(
-                        state = state,
-                        navigator = navigator,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f),
-                        shape = RoundedCornerShape(16.dp),
-                        shadowElevation = 4.dp,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(12.dp),
-                    ) {
-                        Text(
-                            text = state.engineName,
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                        when (current) {
+                            SampleDestination.BasicBrowser -> BasicBrowserSample()
+                            SampleDestination.LoadHtml -> LoadHtmlSample()
+                            SampleDestination.LoadFile -> LoadFileSample()
+                            SampleDestination.StateObservation -> StateObservationSample()
+                            SampleDestination.NavigationControls -> NavigationControlsSample()
+                            SampleDestination.ZoomAndScroll -> ZoomAndScrollSample()
+                            SampleDestination.JavaScriptEvaluation -> JavaScriptSample()
+                            SampleDestination.MessageBridge -> MessageBridgeSample()
+                            SampleDestination.ConsoleForwarding -> ConsoleSample()
+                            SampleDestination.UserScripts -> UserScriptSample()
+                            SampleDestination.UrlInterceptionAndErrors -> InterceptionAndErrorSample()
+                            SampleDestination.WebViewSettingsShowcase -> WebViewSettingsSample()
+                            SampleDestination.LifecycleCallbacks -> LifecycleSample(
+                                onDisposeEvent = { note -> lifecycleNote = note },
+                            )
+                            SampleDestination.EngineAndUtilities -> EngineAndUtilitiesSample()
+                            SampleDestination.DownloadListener -> DownloadSample()
+                            SampleDestination.FileChooser -> FileChooserSample()
+                        }
                     }
                 }
             }

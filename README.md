@@ -45,7 +45,7 @@ Add the dependency to your `commonMain` source set in `build.gradle.kts`:
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("io.github.ringga-dev:servo_webview:0.1.1")
+            implementation("io.github.ringga-dev:servo_webview:0.1.2")
         }
     }
 }
@@ -68,7 +68,7 @@ dependencyResolutionManagement {
 Then add the dependency in `commonMain`:
 
 ```kotlin
-implementation("com.github.ringga-dev:servo-webview:v0.1.1")
+implementation("com.github.ringga-dev:servo-webview:v0.1.2")
 ```
 
 > **Note (JitPack & Desktop JVM):** JitPack builds Kotlin artifacts from source, while gitignored native runtimes (`servo_webview/prebuilt/` and `servo_webview/src/jvmMain/resources/native/`) are not in a raw source checkout. For Desktop JVM, either use the Maven Central / GitHub Packages / GitHub Release artifacts (which bundle native JNI binaries), let `ServoNativeLoader` download the matching release binary automatically, or provision a local build via `:servo_webview:buildServoNative`.
@@ -81,7 +81,7 @@ implementation("com.github.ringga-dev:servo-webview:v0.1.1")
    ```
 2. Add `mavenLocal()` to `settings.gradle.kts` in your consuming project, then add:
    ```kotlin
-   implementation("io.github.ringga-dev:servo_webview:0.1.1")
+   implementation("io.github.ringga-dev:servo_webview:0.1.2")
    ```
 
 > **Note (Android):** `servo_webview` already declares `<uses-permission android:name="android.permission.INTERNET" />` in its library manifest, which merges automatically into your app manifest.

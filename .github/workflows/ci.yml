@@ -117,4 +117,6 @@ jobs:
             :servo_webview:jvmTest \
             :servo_webview:compileKotlinIosArm64 \
             :servo_webview:compileKotlinIosSimulatorArm64 \
+            :shared:compileKotlinIosArm64 \
+            :shared:compileKotlinIosSimulatorArm64 \
             --no-daemon --console=plain

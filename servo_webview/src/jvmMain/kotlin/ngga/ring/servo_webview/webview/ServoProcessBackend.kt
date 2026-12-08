@@ -36,15 +36,10 @@ internal object ServoPrebuiltLocator {
         }
 
         val (platformDir, relativeExePaths) = platformExecutableSpec()
+        // Deliberately no working-directory search: executing a binary found
+        // relative to the process CWD would let any writable startup directory
+        // plant code. Use -Dservo.bin.path/SERVO_BIN_PATH or the per-user cache.
         val roots = buildList {
-            var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-            repeat(5) {
-                dir?.let { base ->
-                    add(File(base, "servo_webview/prebuilt/$platformDir"))
-                    add(File(base, "prebuilt/$platformDir"))
-                }
-                dir = dir?.parentFile
-            }
             System.getProperty("user.home")?.trim()?.takeIf { it.isNotEmpty() }?.let { home ->
                 add(File(home, ".servo_webview/prebuilt/$platformDir"))
             }
@@ -601,6 +596,7 @@ internal class ServoPrebuiltController(
     }
 
     override fun addUserScript(script: WebViewUserScript) {
+        if (runtimeScripts.contains(script)) return
         runtimeScripts.add(script)
         if (state.loadingState == WebViewLoadingState.Finished && state.settings.javaScriptEnabled) {
             evaluateJavaScript(script.source)
@@ -779,7 +775,13 @@ internal class ServoPrebuiltController(
         val sid = sessionId
         sessionId = null
         if (sid != null && baseUrl.isNotEmpty()) {
-            runCatching { delete("$baseUrl/session/$sid") }
+            // Session cleanup hits the network; never block the disposing
+            // (often EDT) thread on it.
+            val sessionUrl = "$baseUrl/session/$sid"
+            Thread({ runCatching { delete(sessionUrl) } }, "servo-session-delete").apply {
+                isDaemon = true
+                start()
+            }
         }
         val proc = process
         process = null
@@ -814,6 +816,9 @@ internal class ServoPrebuiltController(
             }
         }
         try {
+            // Drain bridge/console queues from the outgoing document first;
+            // hooks installed after navigation can only see the new document.
+            runCatching { drainQueuedBridgeAndConsole(sid) }
             postJson("$baseUrl/session/$sid/url", """{"url":"${escapeJson(url)}"}""")
             if (recordHistory) {
                 if (historyIndex < history.lastIndex) {
@@ -822,6 +827,11 @@ internal class ServoPrebuiltController(
                 if (history.lastOrNull() != url) {
                     history.add(url)
                     historyIndex = history.lastIndex
+                    // Bound retention: data-URL entries embed full HTML documents.
+                    while (history.size > 50) {
+                        history.removeAt(0)
+                        historyIndex--
+                    }
                 }
                 updateHistoryFlags()
             }
@@ -893,13 +903,34 @@ internal class ServoPrebuiltController(
         if (newUrl != null && newUrl != lastKnownUrl) {
             lastKnownUrl = newUrl
             if (!newUrl.startsWith("data:")) {
-                if (history.lastOrNull() != newUrl && newUrl != "about:blank") {
-                    if (historyIndex < history.lastIndex) {
-                        history.subList(historyIndex + 1, history.size).clear()
+                // A back/forward traversal revisits an adjacent entry: move the
+                // index instead of treating it as a fresh navigation (which
+                // would truncate the forward stack and break Forward).
+                val backIndex = historyIndex - 1
+                val forwardIndex = historyIndex + 1
+                when {
+                    backIndex >= 0 && history[backIndex] == newUrl -> {
+                        historyIndex = backIndex
+                        updateHistoryFlags()
                     }
-                    history.add(newUrl)
-                    historyIndex = history.lastIndex
-                    updateHistoryFlags()
+
+                    forwardIndex <= history.lastIndex && history[forwardIndex] == newUrl -> {
+                        historyIndex = forwardIndex
+                        updateHistoryFlags()
+                    }
+
+                    history.lastOrNull() != newUrl && newUrl != "about:blank" -> {
+                        if (historyIndex < history.lastIndex) {
+                            history.subList(historyIndex + 1, history.size).clear()
+                        }
+                        history.add(newUrl)
+                        historyIndex = history.lastIndex
+                        while (history.size > 50) {
+                            history.removeAt(0)
+                            historyIndex--
+                        }
+                        updateHistoryFlags()
+                    }
                 }
                 SwingUtilities.invokeLater { state.currentUrl = newUrl }
             }
@@ -1068,8 +1099,56 @@ private fun extractJsonValue(json: String): String? {
     extractJsonStringField(json, "value")?.let { return it }
     val keyIdx = json.indexOf("\"value\"")
     if (keyIdx < 0) return null
-    val colonIdx = json.indexOf(':', keyIdx + 7)
-    if (colonIdx < 0) return null
-    val raw = json.substring(colonIdx + 1).trim().removeSuffix("}").trim()
+    var i = json.indexOf(':', keyIdx + 7)
+    if (i < 0) return null
+    i++
+    while (i < json.length && json[i].isWhitespace()) i++
+    if (i >= json.length) return null
+    val raw = when (json[i]) {
+        '{', '[' -> {
+            // Scan to the matching close bracket, respecting nested
+            // structures and strings (never blindly strip a trailing brace).
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var end = -1
+            var j = i
+            while (j < json.length) {
+                val c = json[j]
+                if (inString) {
+                    when {
+                        escaped -> escaped = false
+                        c == '\\' -> escaped = true
+                        c == '"' -> inString = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{', '[' -> depth++
+                        '}', ']' -> {
+                            depth--
+                            if (depth == 0) {
+                                end = j
+                                break
+                            }
+                        }
+                    }
+                }
+                j++
+            }
+            if (end < 0) return null
+            json.substring(i, end + 1)
+        }
+
+        '"' -> return null // String values are handled by extractJsonStringField above.
+
+        else -> {
+            var j = i
+            while (j < json.length && json[j] !in charArrayOf(',', '}', ' ', '\n', '\r', '\t')) {
+                j++
+            }
+            json.substring(i, j)
+        }
+    }
     return if (raw == "null") null else raw
 }

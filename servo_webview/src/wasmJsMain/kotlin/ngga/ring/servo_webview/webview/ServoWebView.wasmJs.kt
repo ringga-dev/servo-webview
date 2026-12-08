@@ -2,6 +2,7 @@
 
 package ngga.ring.servo_webview.webview
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -9,6 +10,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import kotlin.JsFun
@@ -31,8 +33,10 @@ import org.w3c.dom.events.Event
  * provide native document-start injection or navigation hooks for arbitrary documents.
  */
 
-private const val JS_BRIDGE_SCRIPT =
-    "<script>(function(){if(!window.servoWebView){window.servoWebView={postMessage:function(m){window.parent.postMessage({__servoWebViewMsg:true,payload:typeof m==='string'?m:JSON.stringify(m)},'*');}};}})();</script>"
+private const val JS_BRIDGE_BODY =
+    "(function(){if(!window.servoWebView){window.servoWebView={postMessage:function(m){window.parent.postMessage({__servoWebViewMsg:true,payload:typeof m==='string'?m:JSON.stringify(m)},'*');}};}})();"
+
+private const val JS_BRIDGE_SCRIPT = "<script>$JS_BRIDGE_BODY</script>"
 
 private const val CONSOLE_MESSAGE_TYPE = "servoConsole"
 
@@ -123,6 +127,11 @@ private fun attemptSameOriginConsoleInjection(iframe: HTMLIFrameElement?) {
     runCatching { evalToStringOrNull(win, CONSOLE_SHIM_SCRIPT) }
 }
 
+private val SCRIPT_CLOSING_TAG_REGEX = Regex("""</script""", RegexOption.IGNORE_CASE)
+
+private fun userScriptTag(source: String): String =
+    "<script>${SCRIPT_CLOSING_TAG_REGEX.replace(source, "<\\/script")}</script>"
+
 private fun injectScriptAtDocumentStart(html: String, scriptTag: String): String {
     val leadingDoctype = HTML_DOCTYPE_AT_START_REGEX.find(html)
     if (leadingDoctype == null) {
@@ -142,7 +151,16 @@ private fun injectScriptAtDocumentStart(html: String, scriptTag: String): String
     """(win, script) => {
         try {
             var r = win.eval(script);
-            return r == null ? null : String(r);
+            if (r === null || r === undefined) return null;
+            var t = typeof r;
+            if (t === 'string') return r;
+            if (t === 'number' || t === 'boolean') return String(r);
+            try {
+                var s = JSON.stringify(r);
+                return typeof s === 'string' ? s : String(r);
+            } catch (e2) {
+                return String(r);
+            }
         } catch (e) {
             return null;
         }
@@ -197,11 +215,24 @@ private class WasmWebViewController(
     // `goForward` still ask native history, but flags are best-effort only.
     private val trackedHistory = mutableListOf<String>()
     private var historyIndex: Int = -1
+    private var documentStartInjectedOnCurrentDocument: Boolean = false
+
+    fun documentStartUserScriptsInjected(): Boolean = documentStartInjectedOnCurrentDocument
+
+    fun markDocumentLoaded() {
+        documentStartInjectedOnCurrentDocument = false
+    }
 
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
+        if (url.isBlank()) {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(-1, "Invalid URL: blank URL", url)
+            return
+        }
         // Programmatic navigation check. `additionalHttpHeaders` remains unapplied
         // on iframes; browsers cannot attach headers to ordinary iframe navigation.
-        if (shouldOverrideProvider()?.invoke(url) == true) return
+        if (runCatching { shouldOverrideProvider()?.invoke(url) == true }.getOrDefault(true)) return
+        documentStartInjectedOnCurrentDocument = false
         state.content = WebViewContent.Url(url, additionalHttpHeaders)
         state.currentUrl = url
         beginNavigation()
@@ -225,6 +256,9 @@ private class WasmWebViewController(
         val documentStartScripts = buildString {
             if (consoleShimEnabled) append(CONSOLE_SHIM_SCRIPT_TAG)
             if (bridgeEnabled) append(JS_BRIDGE_SCRIPT)
+            runtimeScripts
+                .filter { it.injectionTime == ScriptInjectionTime.AT_DOCUMENT_START }
+                .forEach { append(userScriptTag(it.source)) }
         }
         // `loadHtml` renders `srcdoc`, so document-start injection can be inserted
         // into the generated document. `mimeType` selects `<base>` injection checks,
@@ -240,12 +274,20 @@ private class WasmWebViewController(
             injectScriptAtDocumentStart(withBase, documentStartScripts)
         }
         iframe?.srcdoc = docWithScripts
+        documentStartInjectedOnCurrentDocument =
+            runtimeScripts.any { it.injectionTime == ScriptInjectionTime.AT_DOCUMENT_START }
         recordNewNavigation("about:srcdoc")
     }
 
     override fun loadFile(filePath: String) {
+        if (filePath.isBlank()) {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(-1, "Invalid file path: blank path", filePath)
+            return
+        }
         val uri = normalizeFilePathToUri(filePath)
-        if (shouldOverrideProvider()?.invoke(uri) == true) return
+        if (runCatching { shouldOverrideProvider()?.invoke(uri) == true }.getOrDefault(true)) return
+        documentStartInjectedOnCurrentDocument = false
         state.content = WebViewContent.File(filePath)
         state.currentUrl = uri
         beginNavigation()
@@ -309,13 +351,49 @@ private class WasmWebViewController(
         // synthesized.
     }
 
+    // Container (layout) size in CSS pixels, reported by the Compose host.
+    // Zooming shrinks the iframe layout box by 1/zoom and scales it back up
+    // visually, so the inner page's layout viewport changes exactly like
+    // Chrome page/pinch zoom (reflow, media queries) instead of merely
+    // magnifying the rendered result via the CSS `zoom` property.
+    private var baseWidthPx: Double = 0.0
+    private var baseHeightPx: Double = 0.0
+
+    fun onContainerSizeChanged(widthPx: Double, heightPx: Double) {
+        baseWidthPx = widthPx
+        baseHeightPx = heightPx
+        applyCurrentZoom()
+    }
+
+    fun resetZoomTransform() {
+        val frame = iframe ?: return
+        frame.style.removeProperty("transform")
+        frame.style.removeProperty("transform-origin")
+        if (baseWidthPx > 0.0 && baseHeightPx > 0.0) {
+            frame.style.width = "${baseWidthPx}px"
+            frame.style.height = "${baseHeightPx}px"
+        }
+    }
+
+    private fun applyCurrentZoom() {
+        val frame = iframe ?: return
+        if (baseWidthPx <= 0.0 || baseHeightPx <= 0.0) return
+        val zoom = state.zoom.clampZoom()
+        if (zoom == 1.0f) {
+            resetZoomTransform()
+            return
+        }
+        frame.style.width = "${baseWidthPx / zoom}px"
+        frame.style.height = "${baseHeightPx / zoom}px"
+        frame.style.setProperty("transform-origin", "0 0", "")
+        frame.style.setProperty("transform", "scale($zoom)", "")
+    }
+
     override fun setZoom(zoom: Float) {
         if (!state.settings.supportZoom) return
         val clamped = zoom.clampZoom()
         state.zoom = clamped
-        iframe?.style?.setProperty("zoom", clamped.toString(), "")
-        // CSS `zoom` is browser-dependent; support for rendering it is not inferred
-        // from `javaScriptEnabled`. Page content may impose its own transforms.
+        applyCurrentZoom()
     }
 
     override fun scrollBy(x: Int, y: Int) {
@@ -334,6 +412,7 @@ private class WasmWebViewController(
     }
 
     override fun addUserScript(script: WebViewUserScript) {
+        if (runtimeScripts.contains(script)) return
         runtimeScripts.add(script)
         if (state.loadingState == WebViewLoadingState.Finished) {
             evaluateJavaScript(script.source, null)
@@ -406,7 +485,10 @@ actual fun ServoWebView(
     onShouldOverrideUrl: ((String) -> Boolean)?,
     onCreated: (() -> Unit)?,
     onDispose: (() -> Unit)?,
+    onDownloadStart: ((WebViewDownloadStart) -> Unit)?,
 ) {
+    // NOTE: `onDownloadStart` is accepted for API parity but never invoked on
+    // web backends: browsers do not expose iframe download interception.
     val currentOnMessage = rememberUpdatedState(onMessage)
     val currentOnConsole = rememberUpdatedState(onConsoleMessage)
     val currentOnShouldOverride = rememberUpdatedState(onShouldOverrideUrl)
@@ -441,11 +523,16 @@ actual fun ServoWebView(
                 val msgEvent = event as? MessageEvent
                 val sourceWindow = iframe?.contentWindow
                 // Only accept messages emitted by this component's iframe, never
-                // by other windows. `event.origin` is not restricted for the
-                // servoWebView bridge; the bridge shim uses targetOrigin `*`.
-                // Cross-origin pages inside this iframe can emit matching messages;
-                // the `source` check does not verify which document sent them.
-                if (msgEvent != null && sourceWindow != null && msgEvent.source === sourceWindow) {
+                // by other windows. `event.origin` is additionally checked against
+                // `bridgeAllowedOrigins` (opaque `"null"` origins belong to
+                // library-generated srcdoc documents). The bridge shim uses
+                // targetOrigin `*`. Cross-origin pages inside this iframe can emit
+                // matching messages when their origin is allowed; the `source`
+                // check alone does not verify which document sent them.
+                val originAllowed = msgEvent == null ||
+                    msgEvent.origin == "null" ||
+                    isOriginAllowedByRules(msgEvent.origin, state.settings.bridgeAllowedOrigins)
+                if (msgEvent != null && sourceWindow != null && msgEvent.source === sourceWindow && originAllowed) {
                     if (isServoWebViewMessage(msgEvent.data)) {
                         val payload = servoWebViewPayload(msgEvent.data)
                         // Bridge output is a string (non-strings were JSON.stringify'd
@@ -519,13 +606,26 @@ actual fun ServoWebView(
                 }
             }
             if (state.settings.javaScriptEnabled && sourceWindow != null) {
-                runtimeScripts.forEach { script ->
-                    runCatching { evalToStringOrNull(sourceWindow, script.source) }
-                    // Errors in individual scripts are isolated; failure cannot be
-                    // reported through `onResult`. Native document-start injection
-                    // and per-script ordering against page scripts are unavailable.
+                if (state.settings.enableMessageBridge) {
+                    // Best-effort bridge shim for same-origin documents loaded via
+                    // loadUrl/loadFile (srcdoc documents already carry it).
+                    runCatching { evalToStringOrNull(sourceWindow, JS_BRIDGE_BODY) }
                 }
+                val hadDocumentStartScripts = controller.documentStartUserScriptsInjected()
+                runtimeScripts
+                    .filter { script ->
+                        !hadDocumentStartScripts ||
+                            script.injectionTime != ScriptInjectionTime.AT_DOCUMENT_START
+                    }
+                    .forEach { script ->
+                        runCatching { evalToStringOrNull(sourceWindow, script.source) }
+                        // Errors in individual scripts are isolated; failure cannot be
+                        // reported through `onResult`. Native document-start injection
+                        // and per-script ordering against page scripts are unavailable
+                        // outside srcdoc documents.
+                    }
             }
+            controller.markDocumentLoaded()
             if (currentOnConsole.value != null) {
                 attemptSameOriginConsoleInjection(frame)
             }
@@ -564,9 +664,9 @@ actual fun ServoWebView(
         if (state.settings.supportZoom) {
             controller.setZoom(state.settings.initialZoom)
         } else {
-            iframe?.style?.removeProperty("zoom")
+            controller.resetZoomTransform()
             // `supportZoom=false` leaves page scaling untouched and removes any
-            // zoom left on a reused iframe; no app-level zoom is applied.
+            // zoom transform left on a reused iframe; no app-level zoom is applied.
         }
 
         when (val initial = state.content) {
@@ -579,7 +679,16 @@ actual fun ServoWebView(
             )
             is WebViewContent.File -> controller.loadFile(initial.path)
         }
-        onCreated?.invoke()
+        if (iframe != null) {
+            onCreated?.invoke()
+        } else {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(
+                code = -1,
+                description = "Failed to create iframe element",
+                url = state.currentUrl,
+            )
+        }
 
         onDispose {
             navigator.detachController(controller)
@@ -601,6 +710,7 @@ actual fun ServoWebView(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(Color(state.settings.backgroundColorArgb))
             .onGloballyPositioned { coords ->
                 val frame = iframe
                 if (frame != null) {
@@ -609,8 +719,7 @@ actual fun ServoWebView(
                     val size = coords.size
                     frame.style.left = "${pos.x / dpr}px"
                     frame.style.top = "${pos.y / dpr}px"
-                    frame.style.width = "${size.width / dpr}px"
-                    frame.style.height = "${size.height / dpr}px"
+                    controller.onContainerSizeChanged(size.width / dpr, size.height / dpr)
                 }
             },
     )

@@ -21,6 +21,9 @@ import androidx.compose.ui.Modifier
  * @param onShouldOverrideUrl Optional navigation interceptor; return `true` to cancel WebView navigation.
  * @param onCreated Invoked after the underlying engine instance has been initialized.
  * @param onDispose Invoked when the WebView is released from composition.
+ * @param onDownloadStart Invoked when the page requests a download (Android
+ * and iOS only; the host application owns handling the download, e.g. via
+ * the platform download manager). Never invoked on JVM/JS/Wasm backends.
  */
 @Composable
 expect fun ServoWebView(
@@ -32,4 +35,5 @@ expect fun ServoWebView(
     onShouldOverrideUrl: ((String) -> Boolean)? = null,
     onCreated: (() -> Unit)? = null,
     onDispose: (() -> Unit)? = null,
+    onDownloadStart: ((WebViewDownloadStart) -> Unit)? = null,
 )

@@ -14,11 +14,13 @@
 | Message `origin`, `source`, `sandbox` | Source handled Android side; not app-level filtering | Page→app source not filtered in Kotlin handler | Browser-origin | Browser-origin | `source`; `origin` partial; `sandbox` | `source`; `origin` partial; `sandbox` |
 | `AT_DOCUMENT_START` | `WebViewCompat`, fallback | `WKUserScript`, injectionTime | No | No verified | Generated `loadHtml`; `loadUrl` no | Generated `loadHtml`; `loadUrl` no |
 | `AT_DOCUMENT_END` | `onPageFinished` + native | `WKUserScript` | Servo loaded scripts | Post-load | `load` | `load` |
-| `evaluateJavaScript`, `evaluateJavaScriptAsync`, `injectScript` | Platform string | Platform string | `format_js_value`; errors partial | Expression + `return`; errors `null` | `eval`; errors `null` | `eval`; errors `null` |
+| `evaluateJavaScript`, `evaluateJavaScriptAsync`, `injectScript` | Canonical (JSON decoded) | Canonical (JSON for collections) | Canonical via `format_js_value`; errors reported | Canonical; errors `null` | Canonical (`JSON.stringify`); errors `null` | Canonical (`JSON.stringify`); errors `null` |
 | `onShouldOverrideUrl` | Android hooks | `WKNavigationDelegate` | `request_navigation` if created + intercept | `performLoadUrl` only | `loadUrl` + `loadFile` | `loadUrl` + `loadFile` |
+| Downloads (`onDownloadStart`) | `DownloadListener` callback | Attachment response cancelled + callback | Not interceptable | Not interceptable | Not interceptable | Not interceptable |
+| File chooser (`<input type=file>`) | System picker via ActivityResultRegistry | Unsupported | Unsupported | Browser-native | Browser-native |
 | In-page navigation interception | Partial | Partial | Partial | No | No | No |
 | `scrollBy`, `scrollTo`, CSS px | CSS JS; no-JS native | JS; no-JS no-op | JS scroll | JS scroll | JS scroll | JS scroll |
-| `setZoom`, `initialZoom`, `supportZoom`, `clampZoom` | CSS `zoom`; no-JS `setInitialScale` | `pageZoom`, pinch | `set_page_zoom` | CSS `zoom` | CSS `zoom` | CSS `zoom` |
+| `setZoom`, `initialZoom`, `supportZoom`, `clampZoom` | CSS `zoom`; no-JS `setInitialScale` | `pageZoom`, pinch | `set_page_zoom` | CSS `zoom` | Transform-scaled iframe (layout-viewport zoom, reflow like pinch) | Transform-scaled iframe (layout-viewport zoom, reflow like pinch) |
 | `domStorageEnabled`, `allowFileAccess`, `allowUniversalAccessFromFileUrls`, `userAgent`, `backgroundColorArgb`, `mediaPlaybackRequiresUserGesture`, `initialZoom`, `supportZoom`, `userScripts`, `enableMessageBridge`, `javaScriptEnabled` | Partial | Partial | Partial | Partial | Partial | Partial |
 | `stopLoading`, `reload`, `goBack`, `goForward`, `canGoBack`, `canGoForward`, `currentUrl`, `pageTitle`, `progress`, `lastError`, `clearError` | Partial | Partial | Partial | Partial | Partial | Partial |
 | Disposal | `removeJavascriptInterface`, `destroy`, `stopLoading` | `removeScriptMessageHandlerForName`, `stopLoading` | `nativeDestroyEngine`, `clearCallbacks`, `detach` | `shutdown`, process kill, session delete | listeners + iframe removal | listeners + iframe removal |
@@ -46,10 +48,25 @@
 
 ### `evaluateJavaScript`
 
-Current return is `String?`; **not** unified JSON + `undefined` + `WebViewJsResult`. Android, iOS, Servo JNI, Servo prebuilt, JS + Wasm output differs; errors often `null`.
+Return is `String?` with one canonical contract on every backend: JS string → contents, number/boolean → plain text, object/array → JSON text, JS `null`/`undefined` → Kotlin `null`. Errors and disposed-view evaluations also complete with `null` (iOS and Servo JNI additionally record them in `lastError`); errors are therefore still indistinguishable from a legitimate `null` result by return value alone — check `lastError` where available.
 
 ### Pending
 
 See `develop/plan/servo-webview-full-repair-plan.md` `F01–F25`, WP + tests.
+
+### Native loading (JVM)
+
+- Libraries are loaded only from the explicit `servo.native.path`/`SERVO_NATIVE_PATH` override, the packaged jar resource, `System.loadLibrary`, the per-user cache (`~/.servo_webview/native/`), or the auto-download fallback. The working directory is deliberately **not** searched.
+- Auto-downloaded libraries are verified by platform file magic (`MZ`/`ELF`/Mach-O) and non-empty size before caching/`System.load`. Disable with `servo.auto.download=false` where policy requires pinned, pre-provisioned binaries.
+- Prebuilt `servoshell` is located via `servo.bin.path`/`SERVO_BIN_PATH` or `~/.servo_webview/prebuilt/<platform>/` only.
+
+### Bridge + files (hardening)
+
+- iOS: bridge messages are accepted from the main frame only; `loadFile` grants read access to the single file, not its parent directory; in-page `file://` navigation is blocked when `allowFileAccess=false`.
+- Android: `allowFileAccess=false` gates `loadFile` and `file://` `loadUrl`; SSL errors are cancelled (never proceeded), HTTP main-frame errors and renderer termination surface via `lastError` instead of a stuck blank page.
+- JS/Wasm: the message-bridge shim is injected best-effort after `load` for same-origin documents (cross-origin pages cannot be bridged from an iframe host).
+- Android bridge now prefers `WebViewCompat.addWebMessageListener` (main-frame messages only, same policy as iOS) with the legacy `addJavascriptInterface` bridge only as an older-WebView fallback; document-start `ScriptHandler`s are retained and removed on release, and a renderer-process death recreates the native view.
+- Popups/JS dialogs are not presented by the library on any backend. Android rejects new-window requests and reports them via `onConsoleMessage` (WARN) and opens the system picker for file choosers; iOS rejects new-window requests and dismisses JS dialogs (alert/confirm/prompt) with completion handlers, reporting both via console WARN; JVM/JS/Wasm leave them to platform defaults (browsers handle iframe file inputs natively).
+- `WebViewSettings.bridgeAllowedOrigins` restricts bridge callers where an origin is exposed (Android WebMessageListener rules, iOS main-frame request origin, JS/Wasm `MessageEvent.origin`); unenforceable on JVM and the legacy Android fallback.
 
 **Source note:** verify output + rendering per platform.

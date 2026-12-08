@@ -32,32 +32,53 @@ interface WebViewPlatformController {
 
 /**
  * Imperative navigation, scrolling, zoom, and script execution controller for [ServoWebView].
+ *
+ * Commands issued before the first controller attaches are queued and replayed
+ * once on attach. After a controller has been attached and detached again,
+ * commands are no longer queued (replaying a stale `loadUrl` on the next view
+ * would corrupt its content); instead they are discarded, and pending
+ * `evaluateJavaScript` callbacks complete with `null` so suspending callers
+ * never hang after disposal.
  */
 @Stable
 class WebViewNavigator {
     @Volatile
     private var controller: WebViewPlatformController? = null
     private val lock = createWebViewLock()
-    private val pendingActions = mutableListOf<(WebViewPlatformController) -> Unit>()
+
+    private class PendingAction(
+        val action: (WebViewPlatformController) -> Unit,
+        val onDiscard: (() -> Unit)?,
+    )
+
+    private val pendingActions = mutableListOf<PendingAction>()
+
+    /** Guarded by [lock]. Distinguishes "never attached" (queue) from "disposed" (discard). */
+    private var everAttached = false
 
     fun attachController(platformController: WebViewPlatformController) {
         val queued = lock.withLock {
             controller = platformController
+            everAttached = true
             if (pendingActions.isEmpty()) {
                 emptyList()
             } else {
                 pendingActions.toList().also { pendingActions.clear() }
             }
         }
-        queued.forEach { action -> action(platformController) }
+        queued.forEach { pending -> pending.action(platformController) }
     }
 
     fun detachController(platformController: WebViewPlatformController) {
-        lock.withLock {
+        val discarded = lock.withLock {
             if (controller === platformController) {
                 controller = null
+                pendingActions.toList().also { pendingActions.clear() }
+            } else {
+                emptyList()
             }
         }
+        discarded.forEach { pending -> pending.onDiscard?.invoke() }
     }
 
     /** Loads a remote, data, or custom-scheme [url]. */
@@ -100,7 +121,15 @@ class WebViewNavigator {
         dispatch { it.goForward() }
     }
 
-    /** Sets the page zoom factor (clamped to `0.25f..5.0f`). */
+    /**
+     * Sets the page zoom factor (clamped to `0.25f..5.0f`).
+     *
+     * On web (JS/Wasm) backends this emulates Chrome page/pinch zoom: the
+     * iframe layout box is shrunk by `1/zoom` and scaled back up with a CSS
+     * transform, so the inner layout viewport changes and the page reflows —
+     * unlike the CSS `zoom` property, which only magnifies the rendering.
+     */
+    
     fun setZoom(zoom: Float) {
         val clamped = zoom.clampZoom()
         dispatch { it.setZoom(clamped) }
@@ -129,9 +158,21 @@ class WebViewNavigator {
         addUserScript(WebViewUserScript(source = source, injectionTime = injectionTime))
     }
 
-    /** Evaluates JavaScript asynchronously and optionally delivers the stringified result. */
+    /**
+     * Evaluates JavaScript asynchronously and optionally delivers the result.
+     *
+     * Result format is canonical across platforms: JS strings return their
+     * contents, numbers/booleans return plain text, objects/arrays return JSON
+     * text, and JS `null`/`undefined`, evaluation errors, disabled JavaScript,
+     * or a disposed/detached view all complete with `null`. Where the backend
+     * reports an evaluation error, it is also recorded in
+     * [WebViewState.lastError].
+     */
     fun evaluateJavaScript(script: String, onResult: ((String?) -> Unit)? = null) {
-        dispatch { it.evaluateJavaScript(script, onResult) }
+        dispatch(
+            action = { it.evaluateJavaScript(script, onResult) },
+            onDiscard = { onResult?.invoke(null) },
+        )
     }
 
     /** Alias for [evaluateJavaScript] when injecting one-shot imperative scripts. */
@@ -139,7 +180,12 @@ class WebViewNavigator {
         evaluateJavaScript(script, onResult)
     }
 
-    /** Suspends until [script] finishes executing in the active document and returns its result. */
+    /**
+     * Suspends until [script] finishes executing in the active document and
+     * returns its result in the canonical format described on
+     * [evaluateJavaScript]. Resumes with `null` if the view is disposed before
+     * the script can run, so callers never suspend forever.
+     */
     suspend fun evaluateJavaScriptAsync(script: String): String? =
         suspendCancellableCoroutine { continuation ->
             val action: (WebViewPlatformController) -> Unit = { activeController ->
@@ -149,21 +195,73 @@ class WebViewNavigator {
                     }
                 }
             }
-            dispatch(action)
+            dispatch(
+                action = action,
+                onDiscard = {
+                    if (continuation.isActive) {
+                        continuation.resume(null)
+                    }
+                },
+            )
             continuation.invokeOnCancellation {
                 // Remove an action that was queued before a controller was attached.
                 // Script already dispatched to an engine cannot necessarily be cancelled.
-                lock.withLock { pendingActions.remove(action) }
+                lock.withLock { pendingActions.removeAll { pending -> pending.action === action } }
             }
         }
 
-    private fun dispatch(action: (WebViewPlatformController) -> Unit) {
+    // `action` stays the last parameter so existing trailing-lambda call sites keep working.
+    /**
+     * Typed convenience wrappers over [evaluateJavaScriptAsync], parsing the
+     * canonical result text. Each returns `null` when the evaluation result
+     * is `null` or cannot be parsed into the requested type — JS values are
+     * never coerced across unrelated types (e.g. `"42"` does not parse as a
+     * boolean).
+     */
+    suspend fun evaluateJavaScriptAsString(script: String): String? =
+        evaluateJavaScriptAsync(script)
+
+    suspend fun evaluateJavaScriptAsInt(script: String): Int? =
+        evaluateJavaScriptAsync(script)?.trim()?.toIntOrNull()
+
+    suspend fun evaluateJavaScriptAsLong(script: String): Long? =
+        evaluateJavaScriptAsync(script)?.trim()?.toLongOrNull()
+
+    suspend fun evaluateJavaScriptAsDouble(script: String): Double? =
+        evaluateJavaScriptAsync(script)?.trim()?.toDoubleOrNull()
+
+    suspend fun evaluateJavaScriptAsBoolean(script: String): Boolean? =
+        when (evaluateJavaScriptAsync(script)?.trim()?.lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+
+    private fun dispatch(
+        onDiscard: (() -> Unit)? = null,
+        action: (WebViewPlatformController) -> Unit,
+    ) {
+        var discardNow = false
         val active = lock.withLock {
             val current = controller
-            if (current == null) {
-                pendingActions.add(action)
+            when {
+                current != null -> current
+                !everAttached -> {
+                    // No view has attached yet: replay on first attach.
+                    pendingActions.add(PendingAction(action, onDiscard))
+                    null
+                }
+
+                else -> {
+                    // The previous view was disposed: drop instead of replaying
+                    // stale commands onto the next view.
+                    discardNow = true
+                    null
+                }
             }
-            current
+        }
+        if (discardNow) {
+            onDiscard?.invoke()
         }
         active?.let(action)
     }

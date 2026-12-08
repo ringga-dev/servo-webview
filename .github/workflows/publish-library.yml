@@ -188,7 +188,7 @@ jobs:
           else
             VERSION="$(grep -E 'findProperty\("POM_VERSION"\)' servo_webview/build.gradle.kts | sed -E 's/.*"([^"]+)"[[:space:]]*$/\1/' | head -n 1)"
             if [ -z "$VERSION" ]; then
-              VERSION="0.1.1"
+              VERSION="0.1.2"
             fi
           fi
           GROUP="${{ vars.POM_GROUP }}"

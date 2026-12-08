@@ -17,8 +17,19 @@ import org.w3c.dom.HTMLIFrameElement
 import org.w3c.dom.MessageEvent
 import org.w3c.dom.events.Event
 
-private const val JS_BRIDGE_SCRIPT =
-    "<script>(function(){if(!window.servoWebView){window.servoWebView={postMessage:function(m){window.parent.postMessage({__servoWebViewMsg:true,payload:typeof m==='string'?m:JSON.stringify(m)},'*');}};}})();</script>"
+private const val JS_BRIDGE_BODY =
+    "(function(){if(!window.servoWebView){window.servoWebView={postMessage:function(m){window.parent.postMessage({__servoWebViewMsg:true,payload:typeof m==='string'?m:JSON.stringify(m)},'*');}};}})();"
+
+private const val JS_BRIDGE_SCRIPT = "<script>$JS_BRIDGE_BODY</script>"
+
+/**
+ * Canonical JS result conversion used by `evaluateJavaScript`:
+ * string → contents, number/boolean → plain text, object/array → JSON text,
+ * null/undefined → Kotlin `null`. Never `String(object)`, which would
+ * produce the useless `"[object Object]"`.
+ */
+private fun canonicalJsEvalResult(value: dynamic): String? =
+    js("""(function(v){if(v===null||v===undefined)return null;var t=typeof v;if(t==='string')return v;if(t==='number'||t==='boolean')return String(v);try{var s=JSON.stringify(v);return typeof s==='string'?s:String(v);}catch(e){return String(v);}})(value)""")?.toString()
 
 private const val CONSOLE_MESSAGE_TYPE = "servoConsole"
 
@@ -156,9 +167,19 @@ private class JsWebViewController(
 
     fun documentStartUserScriptsInjected(): Boolean = documentStartInjectedOnCurrentDocument
 
+    /** Resets per-document injection tracking once a document finished loading. */
+    fun markDocumentLoaded() {
+        documentStartInjectedOnCurrentDocument = false
+    }
+
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
+        if (url.isBlank()) {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(-1, "Invalid URL: blank URL", url)
+            return
+        }
         // Programmatic navigation check. `additionalHttpHeaders` remains unapplied on iframes.
-        if (shouldOverrideProvider()?.invoke(url) == true) return
+        if (runCatching { shouldOverrideProvider()?.invoke(url) == true }.getOrDefault(true)) return
         state.content = WebViewContent.Url(url, additionalHttpHeaders)
         state.currentUrl = url
         state.loadingState = WebViewLoadingState.Loading
@@ -204,9 +225,14 @@ private class JsWebViewController(
     }
 
     override fun loadFile(filePath: String) {
+        if (filePath.isBlank()) {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(-1, "Invalid file path: blank path", filePath)
+            return
+        }
         val uri = normalizeFilePathToUri(filePath)
         // `onShouldOverrideUrl` receives the normalized `file://` URI for `loadFile`.
-        if (shouldOverrideProvider()?.invoke(uri) == true) return
+        if (runCatching { shouldOverrideProvider()?.invoke(uri) == true }.getOrDefault(true)) return
         state.content = WebViewContent.File(filePath)
         state.currentUrl = uri
         state.loadingState = WebViewLoadingState.Loading
@@ -218,12 +244,21 @@ private class JsWebViewController(
     }
 
     override fun reload() {
+        state.loadingState = WebViewLoadingState.Loading
+        state.progress = 0.25f
+        state.lastError = null
         runCatching {
             iframe?.contentWindow?.location?.reload()
         }.onFailure {
-            val current = iframe?.src
-            if (!current.isNullOrBlank()) {
-                iframe.src = current
+            val frame = iframe
+            if (frame != null && frame.hasAttribute("srcdoc")) {
+                // Reassigning srcdoc forces a reload of synthetic HTML content.
+                frame.srcdoc = frame.srcdoc
+            } else {
+                val current = frame?.src
+                if (!current.isNullOrBlank()) {
+                    frame.src = current
+                }
             }
         }
     }
@@ -240,11 +275,49 @@ private class JsWebViewController(
         runCatching { iframe?.contentWindow?.history?.forward() }
     }
 
+    // Container (layout) size in CSS pixels, reported by the Compose host.
+    // Zooming shrinks the iframe layout box by 1/zoom and scales it back up
+    // visually, so the inner page's layout viewport changes exactly like
+    // Chrome page/pinch zoom (reflow, media queries) instead of merely
+    // magnifying the rendered result via the CSS `zoom` property.
+    private var baseWidthPx: Double = 0.0
+    private var baseHeightPx: Double = 0.0
+
+    fun onContainerSizeChanged(widthPx: Double, heightPx: Double) {
+        baseWidthPx = widthPx
+        baseHeightPx = heightPx
+        applyCurrentZoom()
+    }
+
+    fun resetZoomTransform() {
+        val frame = iframe ?: return
+        frame.style.asDynamic().transform = ""
+        frame.style.asDynamic().transformOrigin = ""
+        if (baseWidthPx > 0.0 && baseHeightPx > 0.0) {
+            frame.style.width = "${baseWidthPx}px"
+            frame.style.height = "${baseHeightPx}px"
+        }
+    }
+
+    private fun applyCurrentZoom() {
+        val frame = iframe ?: return
+        if (baseWidthPx <= 0.0 || baseHeightPx <= 0.0) return
+        val zoom = state.zoom.clampZoom()
+        if (zoom == 1.0f) {
+            resetZoomTransform()
+            return
+        }
+        frame.style.width = "${baseWidthPx / zoom}px"
+        frame.style.height = "${baseHeightPx / zoom}px"
+        frame.style.asDynamic().transformOrigin = "0 0"
+        frame.style.asDynamic().transform = "scale($zoom)"
+    }
+
     override fun setZoom(zoom: Float) {
         if (!state.settings.supportZoom) return
         val clamped = zoom.clampZoom()
         state.zoom = clamped
-        iframe?.style?.asDynamic()?.zoom = clamped.toString()
+        applyCurrentZoom()
     }
 
     override fun scrollBy(x: Int, y: Int) {
@@ -256,6 +329,7 @@ private class JsWebViewController(
     }
 
     override fun addUserScript(script: WebViewUserScript) {
+        if (runtimeScripts.contains(script)) return
         runtimeScripts.add(script)
         if (state.loadingState == WebViewLoadingState.Finished) {
             evaluateJavaScript(script.source, null)
@@ -274,7 +348,7 @@ private class JsWebViewController(
         }
         val result = runCatching {
             val evaluated = win.asDynamic().eval(script)
-            evaluated?.toString()
+            canonicalJsEvalResult(evaluated)
         }.getOrNull()
         onResult?.invoke(result)
     }
@@ -290,7 +364,10 @@ actual fun ServoWebView(
     onShouldOverrideUrl: ((String) -> Boolean)?,
     onCreated: (() -> Unit)?,
     onDispose: (() -> Unit)?,
+    onDownloadStart: ((WebViewDownloadStart) -> Unit)?,
 ) {
+    // NOTE: `onDownloadStart` is accepted for API parity but never invoked on
+    // web backends: browsers do not expose iframe download interception.
     val currentOnMessage = rememberUpdatedState(onMessage)
     val currentOnConsole = rememberUpdatedState(onConsoleMessage)
     val currentOnShouldOverride = rememberUpdatedState(onShouldOverrideUrl)
@@ -319,7 +396,11 @@ actual fun ServoWebView(
                 val msgEvent = event as? MessageEvent
                 val sourceWindow = iframe?.contentWindow
                 // Only accept messages emitted by this component's iframe, never by other windows.
-                if (msgEvent != null && sourceWindow != null && msgEvent.source === sourceWindow) {
+                // Opaque ("null") origins belong to library-generated srcdoc documents.
+                val originAllowed = msgEvent == null ||
+                    msgEvent.origin == "null" ||
+                    isOriginAllowedByRules(msgEvent.origin, state.settings.bridgeAllowedOrigins)
+                if (msgEvent != null && sourceWindow != null && msgEvent.source === sourceWindow && originAllowed) {
                     val data = msgEvent.data?.asDynamic()
                     if (data != null && data.__servoWebViewMsg == true) {
                         val payload = data.payload
@@ -374,20 +455,33 @@ actual fun ServoWebView(
             state.loadingState = WebViewLoadingState.Finished
             state.progress = 1f
             state.lastError = null
-            runCatching {
-                val cw = iframe?.contentWindow
-                state.pageTitle = cw?.document?.title?.takeIf { it.isNotBlank() }
-                if (state.settings.javaScriptEnabled) {
-                    runtimeScripts
-                        .filter { script ->
-                            !controller.documentStartUserScriptsInjected() ||
-                                script.injectionTime != ScriptInjectionTime.AT_DOCUMENT_START
-                        }
-                        .forEach { script ->
-                            cw?.asDynamic()?.eval(script.source)
-                        }
+            val cw = iframe?.contentWindow
+            // Each same-origin read is isolated: a cross-origin title/location
+            // access must not skip the remaining setup (scripts, bridge shim).
+            runCatching { cw?.document?.title?.takeIf { it.isNotBlank() } }
+                .getOrNull()
+                ?.let { title -> state.pageTitle = title }
+            runCatching { cw?.location?.href?.takeIf { it.isNotBlank() } }
+                .getOrNull()
+                ?.let { href -> state.currentUrl = href }
+            if (state.settings.javaScriptEnabled) {
+                if (state.settings.enableMessageBridge) {
+                    // Best-effort bridge shim for same-origin documents loaded via
+                    // loadUrl (srcdoc documents already carry it at document start).
+                    // Cross-origin documents cannot be bridged by an iframe host.
+                    runCatching { cw?.asDynamic()?.eval(JS_BRIDGE_BODY) }
                 }
+                val hadDocumentStartScripts = controller.documentStartUserScriptsInjected()
+                runtimeScripts
+                    .filter { script ->
+                        !hadDocumentStartScripts ||
+                            script.injectionTime != ScriptInjectionTime.AT_DOCUMENT_START
+                    }
+                    .forEach { script ->
+                        runCatching { cw?.asDynamic()?.eval(script.source) }
+                    }
             }
+            controller.markDocumentLoaded()
             if (currentOnConsole.value != null) {
                 attemptSameOriginConsoleInjection(iframe)
             }
@@ -408,6 +502,10 @@ actual fun ServoWebView(
                 iframe.setAttribute("sandbox", "")
             } else {
                 iframe.removeAttribute("sandbox")
+            }
+            if (!state.settings.supportZoom) {
+                // A reused iframe may still carry a zoom transform from a previous state.
+                controller.resetZoomTransform()
             }
             document.body?.appendChild(iframe)
             iframe.addEventListener("load", loadListener)
@@ -431,7 +529,16 @@ actual fun ServoWebView(
             )
             is WebViewContent.File -> controller.loadFile(initial.path)
         }
-        onCreated?.invoke()
+        if (iframe != null) {
+            onCreated?.invoke()
+        } else {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(
+                code = -1,
+                description = "Failed to create iframe element",
+                url = state.currentUrl,
+            )
+        }
 
         onDispose {
             navigator.detachController(controller)
@@ -457,8 +564,7 @@ actual fun ServoWebView(
                     val size = coords.size
                     iframe.style.left = "${pos.x / dpr}px"
                     iframe.style.top = "${pos.y / dpr}px"
-                    iframe.style.width = "${size.width / dpr}px"
-                    iframe.style.height = "${size.height / dpr}px"
+                    controller.onContainerSizeChanged(size.width / dpr, size.height / dpr)
                 }
             },
     )

@@ -13,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,9 +45,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.Volatile
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Image as SkiaImage
@@ -69,13 +74,55 @@ private class JvmServoController(
     private val jsRequestIds = AtomicLong(1L)
     private val jsCallbacks = ConcurrentHashMap<Long, (String?) -> Unit>()
 
+    /** Serializes native calls against destroy so a freed handle is never used. */
+    private val nativeLock = Any()
+    private val closed = AtomicBoolean(false)
+    private val addedUserScripts = state.settings.userScripts.toMutableSet()
+
+    /** Re-arms this controller after a new engine handle is created on navigator change. */
+    fun reopen() {
+        synchronized(nativeLock) { closed.set(false) }
+    }
+
+    /**
+     * Closes the controller exactly once: drains pending JavaScript callbacks
+     * with `null` (so `evaluateJavaScriptAsync` never suspends forever) and
+     * destroys the native engine while holding [nativeLock].
+     */
+    fun shutdown() {
+        if (!closed.compareAndSet(false, true)) return
+        val drained = jsCallbacks.values.toList()
+        jsCallbacks.clear()
+        val handle = synchronized(nativeLock) {
+            val current = nativeHandle
+            nativeHandle = 0L
+            current
+        }
+        if (handle != 0L) {
+            runCatching { ServoNativeBridge.nativeDestroyEngine(handle) }
+        }
+        drained.forEach { callback ->
+            SwingUtilities.invokeLater { runCatching { callback(null) } }
+        }
+    }
+
+    private inline fun withNativeHandle(block: (Long) -> Unit) {
+        synchronized(nativeLock) {
+            if (closed.get()) return
+            val handle = nativeHandle
+            if (handle != 0L) block(handle)
+        }
+    }
+
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
+        if (url.isBlank()) {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(-1, "Invalid URL: blank URL", url)
+            return
+        }
         state.content = WebViewContent.Url(url, additionalHttpHeaders)
         state.lastError = null
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeLoadUrl(handle, url)
-        }
+        withNativeHandle { handle -> ServoNativeBridge.nativeLoadUrl(handle, url) }
     }
 
     override fun loadHtml(
@@ -86,27 +133,34 @@ private class JvmServoController(
     ) {
         state.content = WebViewContent.Html(html, baseUrl, mimeType, encoding)
         state.lastError = null
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeLoadHtml(handle, html, baseUrl, mimeType)
-        }
+        withNativeHandle { handle -> ServoNativeBridge.nativeLoadHtml(handle, html, baseUrl, mimeType) }
     }
 
     override fun loadFile(filePath: String) {
+        if (filePath.isBlank()) {
+            state.loadingState = WebViewLoadingState.Error
+            state.lastError = WebViewError(-1, "Invalid file path: blank path", filePath)
+            return
+        }
         state.content = WebViewContent.File(filePath)
         state.currentUrl = normalizeFilePathToUri(filePath)
         state.lastError = null
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeLoadFile(handle, filePath)
-        }
+        withNativeHandle { handle -> ServoNativeBridge.nativeLoadFile(handle, filePath) }
     }
 
     override fun reload() {
-        state.lastError = null
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeReload(handle)
+        // Re-issue by content type: native reload does not reliably replay
+        // synthetic (data-URL) documents.
+        when (val content = state.content) {
+            is WebViewContent.Url -> loadUrl(content.url, content.additionalHttpHeaders)
+            is WebViewContent.Html -> loadHtml(
+                html = content.html,
+                baseUrl = content.baseUrl,
+                mimeType = content.mimeType,
+                encoding = content.encoding,
+            )
+
+            is WebViewContent.File -> loadFile(content.path)
         }
     }
 
@@ -115,27 +169,18 @@ private class JvmServoController(
     }
 
     override fun goBack() {
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeGoBack(handle)
-        }
+        withNativeHandle { handle -> ServoNativeBridge.nativeGoBack(handle) }
     }
 
     override fun goForward() {
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeGoForward(handle)
-        }
+        withNativeHandle { handle -> ServoNativeBridge.nativeGoForward(handle) }
     }
 
     override fun setZoom(zoom: Float) {
         if (!state.settings.supportZoom) return
         val clamped = zoom.clampZoom()
         state.zoom = clamped
-        val handle = nativeHandle
-        if (handle != 0L) {
-            ServoNativeBridge.nativeSetZoom(handle, clamped)
-        }
+        withNativeHandle { handle -> ServoNativeBridge.nativeSetZoom(handle, clamped) }
     }
 
     override fun scrollBy(x: Int, y: Int) {
@@ -147,18 +192,25 @@ private class JvmServoController(
     }
 
     override fun addUserScript(script: WebViewUserScript) {
-        val handle = nativeHandle
-        if (handle != 0L && state.settings.javaScriptEnabled) {
-            ServoNativeBridge.nativeAddUserScript(handle, script.source)
-            if (state.loadingState == WebViewLoadingState.Finished) {
-                evaluateJavaScript(script.source)
+        if (!addedUserScripts.add(script)) return
+        var registered = false
+        withNativeHandle { handle ->
+            if (state.settings.javaScriptEnabled) {
+                registered = true
+                ServoNativeBridge.nativeAddUserScript(handle, script.source)
+                if (state.loadingState == WebViewLoadingState.Finished) {
+                    evaluateJavaScript(script.source)
+                }
             }
+        }
+        if (!registered) {
+            // No engine (yet): forget so a later retry is not deduped away.
+            addedUserScripts.remove(script)
         }
     }
 
     override fun evaluateJavaScript(script: String, onResult: ((String?) -> Unit)?) {
-        val handle = nativeHandle
-        if (handle == 0L || !state.settings.javaScriptEnabled) {
+        if (closed.get() || !state.settings.javaScriptEnabled) {
             onResult?.invoke(null)
             return
         }
@@ -166,18 +218,28 @@ private class JvmServoController(
         if (onResult != null) {
             jsCallbacks[requestId] = onResult
         }
-        ServoNativeBridge.nativeEvaluateJavaScript(handle, script, requestId)
-    }
-
-    fun deliverJavaScriptResult(requestId: Long, result: String?, error: String?) {
-        val cb = jsCallbacks.remove(requestId)
-        if (cb != null) {
-            SwingUtilities.invokeLater { cb(if (error == null) result else null) }
+        var dispatched = false
+        withNativeHandle { handle ->
+            dispatched = true
+            ServoNativeBridge.nativeEvaluateJavaScript(handle, script, requestId)
+        }
+        if (!dispatched && onResult != null && jsCallbacks.remove(requestId) != null) {
+            // Never reached the engine and shutdown did not drain us first.
+            onResult.invoke(null)
         }
     }
 
-    fun clearCallbacks() {
-        jsCallbacks.clear()
+    fun deliverJavaScriptResult(requestId: Long, result: String?, error: String?) {
+        val cb = jsCallbacks.remove(requestId) ?: return
+        SwingUtilities.invokeLater {
+            if (error != null) {
+                state.loadingState = WebViewLoadingState.Error
+                state.lastError = WebViewError(-2, error, state.currentUrl)
+                runCatching { cb(null) }
+            } else {
+                runCatching { cb(result) }
+            }
+        }
     }
 }
 
@@ -247,14 +309,32 @@ actual fun ServoWebView(
     onShouldOverrideUrl: ((String) -> Boolean)?,
     onCreated: (() -> Unit)?,
     onDispose: (() -> Unit)?,
+    onDownloadStart: ((WebViewDownloadStart) -> Unit)?,
 ) {
-    val jniLoadResult = remember { ServoNativeLoader.loadResult }
-    val prebuiltExecutable = remember(jniLoadResult) {
-        if (jniLoadResult.isSuccess) null else ServoPrebuiltLocator.findExecutable()
+    // NOTE: `onDownloadStart` is accepted for API parity but never invoked on
+    // JVM backends: neither the Servo JNI engine nor the prebuilt WebDriver
+    // backend exposes a download interception hook.
+    // Loading the native library may involve a network download (auto-download
+    // fallback); never block composition/the EDT on it. Show a starting banner
+    // until the load settles on a background dispatcher.
+    var jniLoadResult by remember { mutableStateOf<Result<Unit>?>(null) }
+    LaunchedEffect(Unit) {
+        if (jniLoadResult == null) {
+            jniLoadResult = withContext(Dispatchers.Default) { ServoNativeLoader.loadResult }
+        }
+    }
+    val loadResult = jniLoadResult
+    val prebuiltExecutable = remember(loadResult) {
+        if (loadResult?.isFailure == true) ServoPrebuiltLocator.findExecutable() else null
     }
 
     when {
-        jniLoadResult.isSuccess -> JniServoWebView(
+        loadResult == null -> StartingServoBanner(
+            state = state,
+            modifier = modifier,
+        )
+
+        loadResult.isSuccess -> JniServoWebView(
             state = state,
             modifier = modifier,
             navigator = navigator,
@@ -278,7 +358,7 @@ actual fun ServoWebView(
         )
 
         else -> MissingServoBanner(
-            jniError = jniLoadResult.exceptionOrNull()?.message,
+            jniError = loadResult.exceptionOrNull()?.message,
             state = state,
             modifier = modifier,
             navigator = navigator,
@@ -380,7 +460,7 @@ private fun JniServoWebView(
     val currentOnConsole = rememberUpdatedState(onConsoleMessage)
     val currentShouldOverride = rememberUpdatedState(onShouldOverrideUrl)
 
-    DisposableEffect(navigator, state, onShouldOverrideUrl != null) {
+    DisposableEffect(navigator, state) {
         val initialUrl = state.content.toInitialUrlOrNull()
         val initialScripts = if (state.settings.javaScriptEnabled) {
             state.settings.userScripts
@@ -459,7 +539,9 @@ private fun JniServoWebView(
             }
 
             override fun onShouldOverrideUrl(url: String): Boolean =
-                currentShouldOverride.value?.invoke(url) == true
+                // Runs on a native Servo thread: a throwing host callback must
+                // never cross JNI; fail closed (block the navigation) instead.
+                runCatching { currentShouldOverride.value?.invoke(url) == true }.getOrDefault(true)
 
             override fun onError(message: String) {
                 SwingUtilities.invokeLater {
@@ -477,11 +559,14 @@ private fun JniServoWebView(
             userAgent = state.settings.userAgent,
             initialZoom = if (state.settings.supportZoom) state.settings.initialZoom.clampZoom() else 1.0f,
             enableMessageBridge = state.settings.javaScriptEnabled && state.settings.enableMessageBridge,
-            interceptNavigation = onShouldOverrideUrl != null,
+            // Always intercept natively and let the callback decide: toggling
+            // the host callback null↔non-null must not recreate the engine.
+            interceptNavigation = true,
             initialScripts = initialScripts,
             callback = callback,
         )
         controller.nativeHandle = handle
+        controller.reopen()
         navigator.attachController(controller)
 
         if (handle != 0L) {
@@ -493,12 +578,7 @@ private fun JniServoWebView(
 
         onDispose {
             navigator.detachController(controller)
-            controller.clearCallbacks()
-            val toDestroy = controller.nativeHandle
-            controller.nativeHandle = 0L
-            if (toDestroy != 0L) {
-                ServoNativeBridge.nativeDestroyEngine(toDestroy)
-            }
+            controller.shutdown()
             onDispose?.invoke()
         }
     }
@@ -592,18 +672,25 @@ private fun PrebuiltServoWebView(
     val currentOnConsole = rememberUpdatedState(onConsoleMessage)
     val currentShouldOverride = rememberUpdatedState(onShouldOverrideUrl)
 
-    val controller = remember(executable, state) {
-        ServoPrebuiltController(
+    val controllerHolder = remember(executable, state) {
+        arrayOfNulls<ServoPrebuiltController>(1)
+    }
+
+    DisposableEffect(navigator, executable, state) {
+        // Single-use controller per effect run: shutdown() latches a prebuilt
+        // controller closed, so reusing a remembered instance after a
+        // navigator change would leave the view blank forever.
+        val controller = ServoPrebuiltController(
             executable = executable,
             state = state,
             onFrame = { frameBitmapState.value = it },
             onMessage = { msg -> currentOnMessage.value?.invoke(msg) },
             onConsoleMessage = { console -> currentOnConsole.value?.invoke(console) },
-            onShouldOverrideUrl = { url -> currentShouldOverride.value?.invoke(url) == true },
+            onShouldOverrideUrl = { url ->
+                runCatching { currentShouldOverride.value?.invoke(url) == true }.getOrDefault(true)
+            },
         )
-    }
-
-    DisposableEffect(navigator, controller) {
+        controllerHolder[0] = controller
         navigator.attachController(controller)
         controller.start(
             initialWidthPx = viewportSize.width.coerceAtLeast(100),
@@ -614,18 +701,21 @@ private fun PrebuiltServoWebView(
         onDispose {
             navigator.detachController(controller)
             controller.shutdown()
+            if (controllerHolder[0] === controller) {
+                controllerHolder[0] = null
+            }
             onDispose?.invoke()
         }
     }
 
-    val inputSink = remember(controller) {
+    val inputSink = remember(controllerHolder) {
         object : ServoInputSink {
             override fun onViewportResize(widthPx: Int, heightPx: Int, density: Float) {
-                controller.resize(widthPx, heightPx, density)
+                controllerHolder[0]?.resize(widthPx, heightPx, density)
             }
 
             override fun onPointerMove(xPx: Float, yPx: Float, viewSize: IntSize) {
-                controller.sendMouseMove(xPx, yPx, viewSize.width, viewSize.height)
+                controllerHolder[0]?.sendMouseMove(xPx, yPx, viewSize.width, viewSize.height)
             }
 
             override fun onPointerButton(
@@ -640,7 +730,7 @@ private fun PrebuiltServoWebView(
                     PointerButton.Tertiary -> 1
                     else -> 0
                 }
-                controller.sendMouseButton(btn, pressed, xPx, yPx, viewSize.width, viewSize.height)
+                controllerHolder[0]?.sendMouseButton(btn, pressed, xPx, yPx, viewSize.width, viewSize.height)
             }
 
             override fun onScrollWheel(
@@ -650,12 +740,12 @@ private fun PrebuiltServoWebView(
                 yPx: Float,
                 viewSize: IntSize,
             ) {
-                controller.sendWheel(deltaX * 120f, deltaY * 120f, xPx, yPx, viewSize.width, viewSize.height)
+                controllerHolder[0]?.sendWheel(deltaX * 120f, deltaY * 120f, xPx, yPx, viewSize.width, viewSize.height)
             }
 
             override fun onKeyEvent(keyEvent: KeyEvent, pressed: Boolean) {
                 val keyStr = mapComposeKeyToWebDriverString(keyEvent) ?: return
-                controller.sendKey(keyStr, pressed)
+                controllerHolder[0]?.sendKey(keyStr, pressed)
             }
         }
     }
@@ -683,6 +773,24 @@ private fun PrebuiltServoWebView(
 }
 
 @Composable
+private fun StartingServoBanner(
+    state: WebViewState,
+    modifier: Modifier,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(state.settings.backgroundColorArgb)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "Starting Servo Browser Engine...",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    }
+}
+
+@Composable
 private fun MissingServoBanner(
     jniError: String?,
     state: WebViewState,
@@ -704,6 +812,7 @@ private fun MissingServoBanner(
         navigator.attachController(controller)
         onDispose {
             navigator.detachController(controller)
+            controller.shutdown()
             onDispose?.invoke()
         }
     }
@@ -724,11 +833,11 @@ private fun MissingServoBanner(
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = "Place prebuilt Servo in servo_webview/prebuilt/$exeDir/ or ~/.servo_webview/prebuilt/$exeDir/, or pass -Dservo.bin.path=... (optional native build: ./gradlew :servo_webview:buildServoNative)",
+                text = "Place prebuilt Servo in ~/.servo_webview/prebuilt/$exeDir/, or pass -Dservo.bin.path=... (optional native build: ./gradlew :servo_webview:buildServoNative)",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                text = "Prebuilt directory expected at: servo_webview/prebuilt/$exeDir/",
+                text = "Prebuilt directory expected at: ~/.servo_webview/prebuilt/$exeDir/",
                 style = MaterialTheme.typography.bodySmall,
             )
             if (!jniError.isNullOrBlank()) {

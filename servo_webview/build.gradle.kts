@@ -15,7 +15,7 @@ plugins {
 }
 
 group = findProperty("POM_GROUP")?.toString() ?: "io.github.ringga-dev"
-version = findProperty("POM_VERSION")?.toString() ?: "0.1.1"
+version = findProperty("POM_VERSION")?.toString() ?: "0.1.2"
 
 kotlin {
     iosArm64()
@@ -66,6 +66,7 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.compose.ui)
             implementation(libs.androidx.webkit)
+            implementation(libs.androidx.activity.compose)
         }
         jvmMain.dependencies {
             implementation(libs.compose.foundation)
@@ -176,6 +177,22 @@ signing {
         }
         sign(publishing.publications)
     }
+}
+
+// Maven Central (the staging repo used for the Central Portal bundle) rejects
+// unsigned artifacts, so fail fast with an actionable message instead of
+// producing a bundle that can never be uploaded. Local publication
+// (publishToMavenLocal) is unaffected and stays unsigned by design.
+val centralPublishRequested = gradle.startParameter.taskNames.any { task ->
+    task.contains("MavenCentralStaging") || task.contains("packageCentralBundle")
+}
+if (centralPublishRequested && signingKey.isNullOrBlank()) {
+    throw GradleException(
+        "A signing key is required to publish to Maven Central: set " +
+            "'signingInMemoryKey' (and 'signingInMemoryKeyPassword'/'signingInMemoryKeyId') " +
+            "in gradle.properties or the SIGNING_KEY/SIGNING_PASSWORD/SIGNING_KEY_ID " +
+            "environment variables. Use publishToMavenLocal for local verification.",
+    )
 }
 
 // Avoid implicit Gradle task ordering issues between KMP Sign tasks and AbstractPublishToMaven tasks.
